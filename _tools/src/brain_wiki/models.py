@@ -30,6 +30,7 @@ class NoteFrontmatter(BaseModel):
     supersedes: str | None = None
     superseded_by: str | None = None
     rescued_from: str | None = None
+    session_id: str | None = None
 
 
 class NoteRecord(BaseModel):

@@ -23,9 +23,10 @@
 
 .PARAMETER Model
     Model name to configure in .env (only when creating .env) and pull when
-    using Ollama. Defaults per provider (ollama: "qwen3:8b", openai:
-    "gpt-4o-mini", anthropic: "claude-3-5-haiku-latest", gemini:
-    "gemini-2.5-flash", none: "").
+    using Ollama. Defaults to "qwen3:8b" for ollama; for non-ollama providers,
+    omitting -Model leaves BRAIN_LLM_MODEL blank so config.py defaults apply
+    (openai: "gpt-5.4-mini", anthropic: "claude-haiku-5-5", gemini:
+    "gemini-3.8-flash", none: "").
 
 .PARAMETER DryRun
     Preview planned actions with zero mutations to the system or .env.
@@ -37,7 +38,7 @@
     .\scripts\setup.ps1 -DryRun
 
 .EXAMPLE
-    .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-4o-mini
+    .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-5.4-mini
 
 .EXAMPLE
     .\scripts\setup.ps1 -Provider none -SkipConnect
@@ -60,14 +61,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $EffectiveModel = $Model
-if (-not $EffectiveModel) {
-    switch ($Provider) {
-        "ollama"    { $EffectiveModel = "qwen3:8b" }
-        "openai"    { $EffectiveModel = "gpt-4o-mini" }
-        "anthropic" { $EffectiveModel = "claude-3-5-haiku-latest" }
-        "gemini"    { $EffectiveModel = "gemini-2.5-flash" }
-        "none"      { $EffectiveModel = "" }
-    }
+if ((-not $EffectiveModel) -and ($Provider -eq "ollama")) {
+    $EffectiveModel = "qwen3:8b"
 }
 
 $VaultRoot = Split-Path -Parent $PSScriptRoot

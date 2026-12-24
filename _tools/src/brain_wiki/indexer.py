@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
+from brain_wiki.locking import vault_lock
 from brain_wiki.models import NoteRecord, NoteType, SearchHit
 from brain_wiki.redaction import redact_secrets
 from brain_wiki.vault import VaultStore, _project_slug, _replace_with_retry, _unique_temp_path
@@ -137,13 +138,14 @@ class Tier1Indexer:
 
     def rebuild_markdown_indexes(self) -> None:
         """Atomically regenerate ``_index/ACTIVE.md``, ``RECENT_TASKS.md``, and ``PROJECTS.md``."""
-        index_dir = self.vault.vault_path / "_index"
-        active_notes = self.vault.list_active()
-        all_notes = self.vault.iter_notes(include_raw=False)
+        with vault_lock(self.vault.vault_path):
+            index_dir = self.vault.vault_path / "_index"
+            active_notes = self.vault.list_active()
+            all_notes = self.vault.iter_notes(include_raw=False)
 
-        _atomic_write_text(index_dir / "ACTIVE.md", self._render_active_index(active_notes))
-        _atomic_write_text(index_dir / "RECENT_TASKS.md", self._render_recent_tasks_index(all_notes))
-        _atomic_write_text(index_dir / "PROJECTS.md", self._render_projects_index(all_notes, active_notes))
+            _atomic_write_text(index_dir / "ACTIVE.md", self._render_active_index(active_notes))
+            _atomic_write_text(index_dir / "RECENT_TASKS.md", self._render_recent_tasks_index(all_notes))
+            _atomic_write_text(index_dir / "PROJECTS.md", self._render_projects_index(all_notes, active_notes))
 
     def _render_active_index(self, active_notes: list[NoteRecord]) -> str:
         lines = ["# Active Tasks", ""]
@@ -217,54 +219,55 @@ class Tier1Indexer:
 
     def sync_cache(self) -> int:
         """Rebuild ``_index/.cache/tier1.db`` atomically from Markdown source-of-truth notes."""
-        notes = self.vault.iter_notes(include_raw=True)
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_db = _unique_temp_path(self.cache_path)
+        with vault_lock(self.vault.vault_path):
+            notes = self.vault.iter_notes(include_raw=True)
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_db = _unique_temp_path(self.cache_path)
 
-        try:
-            with contextlib.closing(sqlite3.connect(str(tmp_db))) as conn:
-                for stmt in _SCHEMA_SQL:
-                    conn.execute(stmt)
+            try:
+                with contextlib.closing(sqlite3.connect(str(tmp_db))) as conn:
+                    for stmt in _SCHEMA_SQL:
+                        conn.execute(stmt)
 
-                fts_rows = [
-                    (
-                        note.frontmatter.id,
-                        note.rel_path,
-                        note.frontmatter.type,
-                        note.frontmatter.status,
-                        note.frontmatter.project or "",
-                        " ".join(note.frontmatter.tags),
-                        note.frontmatter.title,
-                        note.body,
-                    )
-                    for note in notes
-                ]
-                conn.executemany(
-                    "INSERT INTO notes_fts "
-                    "(note_id, rel_path, note_type, status, project, tags, title, body) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    fts_rows,
-                )
-
-                link_rows: list[tuple[str, str]] = []
-                for note in notes:
-                    for target_slug in _extract_links(note):
-                        link_rows.append((note.frontmatter.id, target_slug))
-                if link_rows:
+                    fts_rows = [
+                        (
+                            note.frontmatter.id,
+                            note.rel_path,
+                            note.frontmatter.type,
+                            note.frontmatter.status,
+                            note.frontmatter.project or "",
+                            " ".join(note.frontmatter.tags),
+                            note.frontmatter.title,
+                            note.body,
+                        )
+                        for note in notes
+                    ]
                     conn.executemany(
-                        "INSERT OR IGNORE INTO links (source_id, target_slug) VALUES (?, ?)",
-                        link_rows,
+                        "INSERT INTO notes_fts "
+                        "(note_id, rel_path, note_type, status, project, tags, title, body) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        fts_rows,
                     )
-                conn.commit()
 
-            _replace_with_retry(tmp_db, self.cache_path)
-            _remove_sqlite_sidecars(self.cache_path)
-        except Exception:
-            tmp_db.unlink(missing_ok=True)
-            _remove_sqlite_sidecars(tmp_db)
-            raise
+                    link_rows: list[tuple[str, str]] = []
+                    for note in notes:
+                        for target_slug in _extract_links(note):
+                            link_rows.append((note.frontmatter.id, target_slug))
+                    if link_rows:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO links (source_id, target_slug) VALUES (?, ?)",
+                            link_rows,
+                        )
+                    conn.commit()
 
-        return len(notes)
+                _replace_with_retry(tmp_db, self.cache_path)
+                _remove_sqlite_sidecars(self.cache_path)
+            except Exception:
+                tmp_db.unlink(missing_ok=True)
+                _remove_sqlite_sidecars(tmp_db)
+                raise
+
+            return len(notes)
 
     def search(self, query: str, scope: str | None = None, limit: int = 8) -> list[SearchHit]:
         """Run sanitized FTS5 BM25 search with boosts, superseded penalty, and 1-hop links."""

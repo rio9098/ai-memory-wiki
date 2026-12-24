@@ -39,7 +39,9 @@ Ollama is optional — you can use **local Ollama**, **any cloud LLM provider** 
 
 ### Choosing Your LLM Provider (Local Ollama, Cloud APIs, or Zero-LLM)
 
-All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zero extra packages** regardless of provider. Secrets detected in transcripts and notes are redacted locally **before** any prompt leaves Python (still, choose `ollama` or `none` if no redacted excerpts may leave your machine).
+All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zero extra packages** regardless of provider.
+
+> **Privacy note when using cloud providers:** The default `ollama` backend keeps 100% of your data on your machine. If you switch `BRAIN_LLM_PROVIDER` to a cloud provider (`openai`, `anthropic`, or `gemini`), `brain rescue` uploads redacted session transcript tails, `brain lint --semantic` uploads redacted knowledge note summaries, and `brain reindex` sends vault Markdown to that provider. Secret redaction is best-effort regex-based — stay on `ollama` or `none` if session text must never leave your machine. Remote cloud base URLs must use `https://` (cleartext `http://` with an API key is refused except on loopback hosts).
 
 | Provider (`BRAIN_LLM_PROVIDER`) | Works With | Standard Env Key Fallbacks | Notes |
 | --- | --- | --- | --- |
@@ -62,7 +64,7 @@ BRAIN_OLLAMA_KEEP_ALIVE=5m
 ```env
 # OpenAI
 BRAIN_LLM_PROVIDER=openai
-BRAIN_LLM_MODEL=gpt-4o-mini
+BRAIN_LLM_MODEL=gpt-5.4-mini
 BRAIN_LLM_API_KEY=sk-...
 ```
 
@@ -70,7 +72,7 @@ BRAIN_LLM_API_KEY=sk-...
 # OpenRouter (free & paid models via OpenAI-compatible API)
 BRAIN_LLM_PROVIDER=openai
 BRAIN_LLM_BASE_URL=https://openrouter.ai/api/v1
-BRAIN_LLM_MODEL=openai/gpt-4o-mini
+BRAIN_LLM_MODEL=openai/gpt-5.4-mini
 BRAIN_LLM_API_KEY=sk-or-...
 ```
 
@@ -94,14 +96,14 @@ BRAIN_LLM_MODEL=your-loaded-model
 ```env
 # Anthropic (native Messages API)
 BRAIN_LLM_PROVIDER=anthropic
-BRAIN_LLM_MODEL=claude-3-5-haiku-latest
+BRAIN_LLM_MODEL=claude-haiku-5-5
 BRAIN_LLM_API_KEY=sk-ant-...
 ```
 
 ```env
 # Google Gemini (native generateContent API; key sent via header)
 BRAIN_LLM_PROVIDER=gemini
-BRAIN_LLM_MODEL=gemini-2.5-flash
+BRAIN_LLM_MODEL=gemini-3.8-flash
 BRAIN_LLM_API_KEY=AIza...
 ```
 
@@ -114,7 +116,7 @@ Bootstrap script examples (automatically skips Ollama install/pull when provider
 
 ```powershell
 # Windows: OpenRouter
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-4o-mini
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-5.4-mini
 
 # Windows: Zero-LLM mode
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider none
@@ -122,10 +124,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider none
 
 ```bash
 # macOS / Linux: Anthropic
-./scripts/setup.sh --provider anthropic --model claude-3-5-haiku-latest
+./scripts/setup.sh --provider anthropic --model claude-haiku-5-5
 
 # macOS / Linux: Google Gemini
-./scripts/setup.sh --provider gemini --model gemini-2.5-flash
+./scripts/setup.sh --provider gemini --model gemini-3.8-flash
 
 # macOS / Linux: Zero-LLM mode
 ./scripts/setup.sh --provider none
@@ -189,7 +191,7 @@ chmod +x ./scripts/setup.sh
 | `-BaseUrl <url>` | `--base-url <url>` | Optional custom API base URL written to `BRAIN_LLM_BASE_URL` when creating `.env` (for OpenRouter, NVIDIA NIM, Groq, DeepSeek, LM Studio, vLLM, etc.). |
 | `-SkipOllama` | `--skip-ollama` | Skip Ollama installation and `ollama pull`. |
 | `-SkipConnect` | `--skip-connect` | Skip `brain connect --auto` and `brain connect hermes`. |
-| `-Model <name>` | `--model <name>` | Target model written to `BRAIN_OLLAMA_MODEL` (for `ollama`) or `BRAIN_LLM_MODEL` (for cloud providers) when creating `.env`. Defaults per provider (`qwen3:8b`, `gpt-4o-mini`, `claude-3-5-haiku-latest`, `gemini-2.5-flash`). |
+| `-Model <name>` | `--model <name>` | Target model written to `BRAIN_OLLAMA_MODEL` (for `ollama`) or `BRAIN_LLM_MODEL` (for cloud providers) when creating `.env`. Defaults to `qwen3:8b` for `ollama`; for non-`ollama` providers, omitting this leaves `BRAIN_LLM_MODEL` blank so `config.py` defaults apply (`gpt-5.4-mini`, `claude-haiku-5-5`, `gemini-3.8-flash`). |
 | `-DryRun` | `--dry-run` | Print planned actions (and run connector `--dry-run` previews if available) with zero mutations. |
 | `Get-Help .\scripts\setup.ps1` | `-h` / `--help` | Show usage and flags. |
 

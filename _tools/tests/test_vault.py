@@ -473,3 +473,162 @@ def test_atomic_write_retries_transient_permission_error(
     parts = seen_tmp_names[0].split(".tmp.", 1)[1].split(".")
     assert len(parts) == 3
     assert len(parts[2]) == 32
+
+
+def test_vault_lock_is_reentrant_same_thread_and_excludes_other_processes(tmp_vault: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    from brain_wiki.locking import vault_lock
+
+    # Re-entrant acquisition on the same thread never deadlocks.
+    with vault_lock(tmp_vault, timeout=1.0):
+        with vault_lock(tmp_vault, timeout=0.5):
+            lock_file = tmp_vault / "_index" / ".cache" / "vault.lock"
+            assert lock_file.is_file()
+
+    # Cross-process exclusion: child holds lock, parent times out, then succeeds after release.
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    holder_code = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {src_root!r})",
+            "from pathlib import Path",
+            "from brain_wiki.locking import vault_lock",
+            "v = Path(sys.argv[1])",
+            "with vault_lock(v, timeout=5.0):",
+            "    print('LOCKED', flush=True)",
+            "    sys.stdin.readline()",
+            "    print('RELEASED', flush=True)",
+        ]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(tmp_vault)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "LOCKED", f"child failed: {proc.stderr.read() if proc.stderr else ''}"
+
+        with pytest.raises(TimeoutError):
+            with vault_lock(tmp_vault, timeout=0.25):
+                pytest.fail("parent acquired lock while child process held it")
+
+        # Release child slightly after parent starts waiting -> parent acquires cleanly.
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            assert proc.stdin is not None
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+
+        import threading
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+        with vault_lock(tmp_vault, timeout=3.0):
+            pass
+        releaser.join(timeout=2.0)
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_vault_blocks_reads_and_writes_outside_content_markdown_directories(tmp_vault: Path) -> None:
+    from brain_wiki.linter import VaultLinter
+
+    store = VaultStore(tmp_vault)
+
+    # Seed sensitive & non-content files inside the vault root.
+    env_file = tmp_vault / ".env"
+    env_original = "BRAIN_HTTP_TOKEN=super-secret-http-token\nBRAIN_LLM_API_KEY=sk-secret-key\n"
+    env_file.write_text(env_original, encoding="utf-8")
+
+    pyproject = tmp_vault / "_tools" / "pyproject.toml"
+    pyproject.parent.mkdir(parents=True, exist_ok=True)
+    pyproject.write_text("[project]\nname = 'brain-wiki'\n", encoding="utf-8")
+
+    agents_yaml = tmp_vault / "_schema" / "agents.yaml"
+    agents_yaml.parent.mkdir(parents=True, exist_ok=True)
+    agents_yaml.write_text("claude: {}\n", encoding="utf-8")
+
+    git_config = tmp_vault / ".git" / "config"
+    git_config.parent.mkdir(parents=True, exist_ok=True)
+    git_config.write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+
+    readme = tmp_vault / "README.md"
+    readme.write_text("# Vault README\n", encoding="utf-8")
+
+    active_index = tmp_vault / "_index" / "ACTIVE.md"
+    active_index.parent.mkdir(parents=True, exist_ok=True)
+    active_index.write_text("# Active Index\n", encoding="utf-8")
+
+    hidden_md = tmp_vault / "active" / ".hidden.md"
+    hidden_md.write_text("# Hidden\n", encoding="utf-8")
+
+    non_md_in_knowledge = tmp_vault / "knowledge" / "script.py"
+    non_md_in_knowledge.write_text("print('hi')\n", encoding="utf-8")
+
+    # Every non-content, hidden, or non-.md path with a separator raises PermissionError.
+    for blocked in (
+        "./.env",
+        ".\\.env",
+        "_tools/pyproject.toml",
+        "_schema/agents.yaml",
+        ".git/config",
+        "_index/ACTIVE.md",
+        "./README.md",
+        "active/.hidden.md",
+        "knowledge/script.py",
+        str(env_file),
+    ):
+        with pytest.raises(PermissionError, match="Refusing to read"):
+            store.get_note(blocked)
+
+    # Bare ".env" (no separator) never leaks via ID/stem scan either.
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        store.get_note(".env")
+
+    # Superseding .env or non-content files fails without mutating them.
+    for target in ("./.env", "_tools/pyproject.toml", "_schema/agents.yaml", "_index/ACTIVE.md"):
+        with pytest.raises(PermissionError):
+            store.save_knowledge(
+                title="Tamper Attempt",
+                category="gotchas",
+                content="Should not modify target.",
+                agent="claude",
+                supersedes=target,
+            )
+
+    assert env_file.read_text(encoding="utf-8") == env_original
+    assert pyproject.read_text(encoding="utf-8") == "[project]\nname = 'brain-wiki'\n"
+    assert agents_yaml.read_text(encoding="utf-8") == "claude: {}\n"
+
+    # Direct writes to non-content or non-.md files are blocked by _assert_writable.
+    for bad_write in (env_file, pyproject, readme, active_index, hidden_md, non_md_in_knowledge):
+        with pytest.raises(PermissionError):
+            store._atomic_write_text(bad_write, "overwrite")
+
+    # Knowledge categories cannot escape knowledge/ into active/, tasks/, or projects/.
+    for escaping_category in ("../active", "../tasks", "../projects", str(tmp_vault / "active")):
+        with pytest.raises(PermissionError, match="knowledge/"):
+            store.save_knowledge("Escaped Note", escaping_category, "Should fail.", agent="claude")
+    assert store.list_active() == []
+
+    # Legitimate read of raw/*.md and linter write to _index/LINT_REPORT.md still work.
+    raw_note = tmp_vault / "raw" / "paper.md"
+    raw_note.write_text("# Source Paper\n\nImmutable reference.\n", encoding="utf-8")
+    loaded_raw = store.get_note("raw/paper.md")
+    assert "Immutable reference." in loaded_raw.body
+
+    report = VaultLinter(store).lint(write_report=True)
+    assert report is not None
+    assert (tmp_vault / "_index" / "LINT_REPORT.md").is_file()
+
+

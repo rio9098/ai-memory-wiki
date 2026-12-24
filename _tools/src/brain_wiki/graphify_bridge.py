@@ -179,10 +179,9 @@ class GraphifyBridge:
                     return normalized
 
         vault_posix = self.config.vault_path.resolve().as_posix().rstrip("/")
-        norm_cmp = os.path.normcase(normalized).replace("\\", "/")
-        vault_cmp = os.path.normcase(vault_posix).replace("\\", "/").rstrip("/")
-        if norm_cmp.startswith(vault_cmp + "/"):
-            return normalized[len(vault_posix) + 1 :]
+        vault_prefix = vault_posix + "/"
+        if normalized[: len(vault_prefix)].lower() == vault_prefix.lower():
+            return normalized[len(vault_prefix) :]
 
         staging_match = _STAGING_DIR_RE.search(normalized)
         if staging_match:

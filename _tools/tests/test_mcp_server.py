@@ -349,48 +349,109 @@ async def test_mcp_save_knowledge_protects_raw_immutability(tmp_vault: Path) -> 
     assert raw_file.read_text(encoding="utf-8") == original_content
 
 
-def test_stdio_transport_clean_handshake(tmp_vault: Path) -> None:
-    requests = "\n".join(
-        [
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "pytest-stdio", "version": "0.1.0"},
-                    },
-                }
-            ),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-        ]
-    ) + "\n"
+@pytest.mark.asyncio
+async def test_mcp_blocks_reading_or_superseding_env_and_non_content_files(tmp_vault: Path) -> None:
+    env_file = tmp_vault / ".env"
+    env_original = "BRAIN_HTTP_TOKEN=secret-http-token\nBRAIN_LLM_API_KEY=sk-secret-api-key\n"
+    env_file.write_text(env_original, encoding="utf-8")
 
-    proc = subprocess.run(
+    server = create_mcp_server(BrainConfig(vault_path=tmp_vault))
+
+    with pytest.raises(Exception, match="Refusing to read"):
+        await server.call_tool("brain_get_note", {"path_or_id": "./.env"})
+
+    with pytest.raises(Exception, match="Refusing to read"):
+        await server.call_tool(
+            "brain_save_knowledge",
+            {
+                "title": "Corrupt Env",
+                "category": "gotchas",
+                "content": "Must never touch .env",
+                "agent": "hermes",
+                "supersedes": "./.env",
+            },
+        )
+
+    assert env_file.read_text(encoding="utf-8") == env_original
+
+
+@pytest.mark.asyncio
+async def test_mcp_converts_vault_lock_timeout_to_actionable_tool_error(
+    tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from brain_wiki import vault as vault_mod
+
+    @contextmanager
+    def fake_timeout_lock(*args: Any, **kwargs: Any):
+        raise TimeoutError("timed out waiting for vault lock")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(vault_mod, "vault_lock", fake_timeout_lock)
+    server = create_mcp_server(BrainConfig(vault_path=tmp_vault))
+
+    with pytest.raises(Exception, match=r"(?i)vault is busy.*retry"):
+        await server.call_tool(
+            "brain_start_task",
+            {"title": "Contended Task", "goal": "Test timeout mapping", "agent": "claude"},
+        )
+
+
+def test_stdio_transport_clean_handshake(tmp_vault: Path) -> None:
+    proc = subprocess.Popen(
         [sys.executable, "-m", "brain_wiki.mcp_server", "--transport", "stdio", "--vault", str(tmp_vault)],
-        input=requests,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        timeout=15,
-        check=False,
     )
-    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    try:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
-    # Every non-empty stdout line must be valid JSON-RPC (no stray log corruption).
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    assert len(lines) == 2, f"Unexpected stdout lines: {lines!r}\nstderr: {proc.stderr}"
-    messages = [json.loads(line) for line in lines]
+        def _send(msg: dict[str, Any]) -> None:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
 
-    init_msg = next(msg for msg in messages if msg.get("id") == 1)
-    assert init_msg["result"]["serverInfo"]["name"] == "ai-memory-wiki"
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-stdio", "version": "0.1.0"},
+                },
+            }
+        )
+        init_line = proc.stdout.readline()
+        assert init_line.strip(), f"Empty initialize response; stderr: {proc.stderr.read()}"
+        init_msg = json.loads(init_line)
+        assert init_msg["id"] == 1
+        assert init_msg["result"]["serverInfo"]["name"] == "ai-memory-wiki"
 
-    list_msg = next(msg for msg in messages if msg.get("id") == 2)
-    tool_names = {tool["name"] for tool in list_msg["result"]["tools"]}
-    assert tool_names == EXPECTED_TOOLS
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+
+        list_line = proc.stdout.readline()
+        assert list_line.strip(), f"Empty tools/list response; stderr: {proc.stderr.read()}"
+        list_msg = json.loads(list_line)
+        assert list_msg["id"] == 2
+        tool_names = {tool["name"] for tool in list_msg["result"]["tools"]}
+        assert tool_names == EXPECTED_TOOLS
+
+        proc.stdin.close()
+        trailing_stdout = proc.stdout.read()
+        stderr = proc.stderr.read()
+        returncode = proc.wait(timeout=15)
+        assert returncode == 0, f"stderr: {stderr}"
+        assert trailing_stdout.strip() == "", f"Unexpected trailing stdout: {trailing_stdout!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 @pytest.mark.asyncio

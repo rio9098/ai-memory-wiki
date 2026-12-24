@@ -13,6 +13,7 @@ from typing import Any, get_args
 
 import yaml
 
+from brain_wiki.locking import vault_lock
 from brain_wiki.models import NoteFrontmatter, NoteRecord, NoteType, TaskStatus
 from brain_wiki.redaction import redact_secrets
 
@@ -52,6 +53,7 @@ _STANDARD_FM_ORDER: tuple[str, ...] = (
     "supersedes",
     "superseded_by",
     "rescued_from",
+    "session_id",
     "agents",
     "tags",
     "created",
@@ -400,7 +402,7 @@ def _render_note(frontmatter: NoteFrontmatter, body: str) -> str:
         if key not in dumped:
             continue
         value = dumped[key]
-        if key == "rescued_from" and value is None:
+        if key in ("rescued_from", "session_id") and value is None:
             continue
         if isinstance(value, datetime):
             value = _format_ts(value)
@@ -450,9 +452,19 @@ def _format_wikilink(link: str) -> str:
 class VaultStore:
     """Safe, atomic read/write layer over an Obsidian Markdown vault."""
 
+    _WRITABLE_CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge")
+    _READABLE_CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge", "raw")
+
     def __init__(self, vault_path: Path) -> None:
         self.vault_path = Path(vault_path).expanduser().resolve()
         self._raw_dir = (self.vault_path / "raw").resolve()
+        self._index_dir = (self.vault_path / "_index").resolve()
+        self._writable_dirs: tuple[Path, ...] = tuple(
+            (self.vault_path / name).resolve() for name in self._WRITABLE_CONTENT_DIRS
+        )
+        self._readable_dirs: tuple[Path, ...] = tuple(
+            (self.vault_path / name).resolve() for name in self._READABLE_CONTENT_DIRS
+        )
 
     def _assert_inside_vault(self, target: Path) -> Path:
         resolved = target.resolve()
@@ -460,10 +472,35 @@ class VaultStore:
             raise PermissionError(f"Path escapes vault root: {target}")
         return resolved
 
-    def _assert_writable(self, target: Path) -> Path:
+    def _has_dot_segment(self, resolved: Path) -> bool:
+        rel_parts = resolved.relative_to(self.vault_path).parts
+        return any(part.startswith(".") for part in rel_parts)
+
+    def _assert_readable_note(self, target: Path) -> Path:
+        resolved = self._assert_inside_vault(target)
+        if self._has_dot_segment(resolved):
+            raise PermissionError(f"Refusing to read dotfile or hidden path: {target}")
+        if resolved.suffix.lower() != ".md":
+            raise PermissionError(f"Refusing to read non-Markdown file: {target}")
+        if not any(resolved.is_relative_to(allowed) for allowed in self._readable_dirs):
+            raise PermissionError(
+                f"Refusing to read outside vault content directories (active/tasks/projects/knowledge/raw): {target}"
+            )
+        return resolved
+
+    def _assert_writable(self, target: Path, *, allow_index: bool = False) -> Path:
         resolved = self._assert_inside_vault(target)
         if resolved == self._raw_dir or resolved.is_relative_to(self._raw_dir):
             raise PermissionError(f"Refusing to write inside immutable raw/ directory: {target}")
+        if self._has_dot_segment(resolved):
+            raise PermissionError(f"Refusing to write dotfile or hidden path: {target}")
+        if resolved.suffix.lower() != ".md":
+            raise PermissionError(f"Refusing to write non-Markdown file: {target}")
+        allowed_dirs = self._writable_dirs + ((self._index_dir,) if allow_index else ())
+        if not any(resolved.is_relative_to(allowed) for allowed in allowed_dirs):
+            raise PermissionError(
+                f"Refusing to write outside writable vault directories (active/tasks/projects/knowledge): {target}"
+            )
         return resolved
 
     def _assert_active_task(self, record: NoteRecord) -> Path:
@@ -475,8 +512,8 @@ class VaultStore:
             )
         return resolved
 
-    def _atomic_write_text(self, target: Path, content: str) -> str:
-        resolved = self._assert_writable(target)
+    def _atomic_write_text(self, target: Path, content: str, *, allow_index: bool = False) -> str:
+        resolved = self._assert_writable(target, allow_index=allow_index)
         redacted, _ = redact_secrets(content)
         redacted = _quote_bare_redacted_yaml(redacted)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -526,7 +563,7 @@ class VaultStore:
         fm_data["created"] = _parse_datetime(fm_data.get("created"), stat_mtime)
         fm_data["updated"] = _parse_datetime(fm_data.get("updated"), stat_mtime)
 
-        for opt_key in ("project", "repo_path", "supersedes", "superseded_by", "rescued_from"):
+        for opt_key in ("project", "repo_path", "supersedes", "superseded_by", "rescued_from", "session_id"):
             if opt_key in fm_data and fm_data[opt_key] is not None:
                 fm_data[opt_key] = str(fm_data[opt_key])
 
@@ -551,9 +588,13 @@ class VaultStore:
         return candidate
 
     def _resolve_knowledge_target(self, category: str, slug: str) -> Path:
+        knowledge_dir = (self.vault_path / "knowledge").resolve()
         raw_category = (category or "").strip()
         if raw_category and Path(raw_category).is_absolute():
-            return self._assert_writable(Path(raw_category) / f"{slug}.md")
+            candidate = self._assert_writable(Path(raw_category) / f"{slug}.md")
+            if not candidate.is_relative_to(knowledge_dir):
+                raise PermissionError(f"Knowledge category must stay inside knowledge/: {category!r}")
+            return candidate
 
         parts: list[str] = []
         for segment in raw_category.replace("\\", "/").split("/"):
@@ -565,9 +606,10 @@ class VaultStore:
             else:
                 parts.append(_slugify(seg))
 
-        base_dir = self.vault_path / "knowledge"
-        target_dir = base_dir.joinpath(*parts) if parts else base_dir
+        target_dir = knowledge_dir.joinpath(*parts) if parts else knowledge_dir
         target = self._assert_writable(target_dir / f"{slug}.md")
+        if not target.is_relative_to(knowledge_dir):
+            raise PermissionError(f"Knowledge category must stay inside knowledge/: {category!r}")
         return target
 
     def _ensure_project_hub(
@@ -651,47 +693,48 @@ class VaultStore:
         tags: list[str] | None = None,
     ) -> NoteRecord:
         """Create a new active task note (and project hub if missing)."""
-        now = _utc_now()
-        clean_title, _ = redact_secrets(title.strip())
-        clean_goal, _ = redact_secrets(goal.strip())
-        clean_agent, _ = redact_secrets(agent.strip())
-        clean_repo, _ = redact_secrets(repo_path.strip()) if repo_path else (None, 0)
-        clean_tags = _dedupe_append([], [redact_secrets(t.strip())[0] for t in (tags or []) if t.strip()])
+        with vault_lock(self.vault_path):
+            now = _utc_now()
+            clean_title, _ = redact_secrets(title.strip())
+            clean_goal, _ = redact_secrets(goal.strip())
+            clean_agent, _ = redact_secrets(agent.strip())
+            clean_repo, _ = redact_secrets(repo_path.strip()) if repo_path else (None, 0)
+            clean_tags = _dedupe_append([], [redact_secrets(t.strip())[0] for t in (tags or []) if t.strip()])
 
-        base_id = f"{now.strftime('%Y-%m-%d')}-{_slugify(clean_title)}"
-        task_id = self._dedup_task_id(base_id)
+            base_id = f"{now.strftime('%Y-%m-%d')}-{_slugify(clean_title)}"
+            task_id = self._dedup_task_id(base_id)
 
-        project_link: str | None = None
-        if project and project.strip():
-            project_link, _, _ = _project_parts(project)
-            self._ensure_project_hub(project=project, agent=clean_agent, repo_path=clean_repo, now=now)
+            project_link: str | None = None
+            if project and project.strip():
+                project_link, _, _ = _project_parts(project)
+                self._ensure_project_hub(project=project, agent=clean_agent, repo_path=clean_repo, now=now)
 
-        fm = NoteFrontmatter(
-            id=task_id,
-            title=clean_title,
-            type="active-task",
-            status="in-progress",
-            project=project_link,
-            repo_path=clean_repo,
-            agents=[clean_agent],
-            tags=clean_tags,
-            created=now,
-            updated=now,
-        )
-        body = "\n\n".join(
-            [
-                f"# {clean_title}",
-                f"## Goal\n\n{clean_goal}",
-                "## Current State\n\n_Initial task state._",
-                "## Decisions Made\n\n- _None recorded yet._",
-                "## Next Concrete Step\n\n_Define the immediate next action._",
-                "## Blockers / Open Questions\n\n- _None._",
-                f"## Activity Log\n\n- {_format_ts(now)} [{clean_agent}]: Started task.",
-            ]
-        )
-        target = self.vault_path / "active" / f"{task_id}.md"
-        self._atomic_write_text(target, _render_note(fm, body))
-        return self._load_note(target)
+            fm = NoteFrontmatter(
+                id=task_id,
+                title=clean_title,
+                type="active-task",
+                status="in-progress",
+                project=project_link,
+                repo_path=clean_repo,
+                agents=[clean_agent],
+                tags=clean_tags,
+                created=now,
+                updated=now,
+            )
+            body = "\n\n".join(
+                [
+                    f"# {clean_title}",
+                    f"## Goal\n\n{clean_goal}",
+                    "## Current State\n\n_Initial task state._",
+                    "## Decisions Made\n\n- _None recorded yet._",
+                    "## Next Concrete Step\n\n_Define the immediate next action._",
+                    "## Blockers / Open Questions\n\n- _None._",
+                    f"## Activity Log\n\n- {_format_ts(now)} [{clean_agent}]: Started task.",
+                ]
+            )
+            target = self.vault_path / "active" / f"{task_id}.md"
+            self._atomic_write_text(target, _render_note(fm, body))
+            return self._load_note(target)
 
     def checkpoint_task(
         self,
@@ -705,50 +748,51 @@ class VaultStore:
         status: TaskStatus | None = None,
     ) -> NoteRecord:
         """Update managed handoff sections while preserving custom Obsidian content."""
-        record = self.get_note(task_id)
-        self._assert_active_task(record)
+        with vault_lock(self.vault_path):
+            record = self.get_note(task_id)
+            self._assert_active_task(record)
 
-        now = _utc_now()
-        clean_state, _ = redact_secrets(current_state.strip())
-        clean_next, _ = redact_secrets(next_step.strip())
-        clean_agent, _ = redact_secrets(agent.strip())
+            now = _utc_now()
+            clean_state, _ = redact_secrets(current_state.strip())
+            clean_next, _ = redact_secrets(next_step.strip())
+            clean_agent, _ = redact_secrets(agent.strip())
 
-        new_status: TaskStatus = status if status is not None else record.frontmatter.status
-        updated_fm = record.frontmatter.model_copy(
-            update={
-                "status": new_status,
-                "agents": _dedupe_append(record.frontmatter.agents, [clean_agent]),
-                "updated": now,
+            new_status: TaskStatus = status if status is not None else record.frontmatter.status
+            updated_fm = record.frontmatter.model_copy(
+                update={
+                    "status": new_status,
+                    "agents": _dedupe_append(record.frontmatter.agents, [clean_agent]),
+                    "updated": now,
+                }
+            )
+
+            replace_sections: dict[str, str] = {
+                "Current State": clean_state,
+                "Next Concrete Step": clean_next,
             }
-        )
+            if blockers is not None:
+                clean_blockers = [redact_secrets(item.strip())[0] for item in blockers if item.strip()]
+                replace_sections["Blockers / Open Questions"] = _format_bullets(clean_blockers)
 
-        replace_sections: dict[str, str] = {
-            "Current State": clean_state,
-            "Next Concrete Step": clean_next,
-        }
-        if blockers is not None:
-            clean_blockers = [redact_secrets(item.strip())[0] for item in blockers if item.strip()]
-            replace_sections["Blockers / Open Questions"] = _format_bullets(clean_blockers)
+            first_state_line = clean_state.splitlines()[0] if clean_state else "Updated state."
+            merge_sections: dict[str, list[str]] = {
+                "Activity Log": [f"{_format_ts(now)} [{clean_agent}]: Checkpoint ({new_status}) — {first_state_line}"],
+            }
+            if decisions:
+                merge_sections["Decisions Made"] = [redact_secrets(item.strip())[0] for item in decisions if item.strip()]
+            if files_touched:
+                merge_sections["Files Touched"] = [
+                    redact_secrets(item.strip())[0] for item in files_touched if item.strip()
+                ]
 
-        first_state_line = clean_state.splitlines()[0] if clean_state else "Updated state."
-        merge_sections: dict[str, list[str]] = {
-            "Activity Log": [f"{_format_ts(now)} [{clean_agent}]: Checkpoint ({new_status}) — {first_state_line}"],
-        }
-        if decisions:
-            merge_sections["Decisions Made"] = [redact_secrets(item.strip())[0] for item in decisions if item.strip()]
-        if files_touched:
-            merge_sections["Files Touched"] = [
-                redact_secrets(item.strip())[0] for item in files_touched if item.strip()
-            ]
-
-        updated_body = _upsert_sections(
-            record.body,
-            updated_fm.title,
-            replace=replace_sections,
-            merge_bullets=merge_sections,
-        )
-        self._atomic_write_text(record.path, _render_note(updated_fm, updated_body))
-        return self._load_note(record.path)
+            updated_body = _upsert_sections(
+                record.body,
+                updated_fm.title,
+                replace=replace_sections,
+                merge_bullets=merge_sections,
+            )
+            self._atomic_write_text(record.path, _render_note(updated_fm, updated_body))
+            return self._load_note(record.path)
 
     def complete_task(
         self,
@@ -759,59 +803,60 @@ class VaultStore:
         lessons_learned: list[str] | None = None,
     ) -> NoteRecord:
         """Archive a task atomically to ``tasks/YYYY/MM/<id>.md`` and link from its hub."""
-        record = self.get_note(task_id)
-        self._assert_active_task(record)
+        with vault_lock(self.vault_path):
+            record = self.get_note(task_id)
+            self._assert_active_task(record)
 
-        now = _utc_now()
-        clean_summary, _ = redact_secrets(summary.strip())
-        clean_agent, _ = redact_secrets(agent.strip())
+            now = _utc_now()
+            clean_summary, _ = redact_secrets(summary.strip())
+            clean_agent, _ = redact_secrets(agent.strip())
 
-        archive_dir = self.vault_path / "tasks" / f"{now.year:04d}" / f"{now.month:02d}"
-        dest_path = self._assert_writable(archive_dir / f"{record.frontmatter.id}.md")
+            archive_dir = self.vault_path / "tasks" / f"{now.year:04d}" / f"{now.month:02d}"
+            dest_path = self._assert_writable(archive_dir / f"{record.frontmatter.id}.md")
 
-        summary_block = clean_summary
-        if outcomes:
-            clean_outcomes = [redact_secrets(item.strip())[0] for item in outcomes if item.strip()]
-            if clean_outcomes:
-                summary_block = f"{clean_summary}\n\n### Outcomes\n\n{_format_bullets(clean_outcomes)}"
+            summary_block = clean_summary
+            if outcomes:
+                clean_outcomes = [redact_secrets(item.strip())[0] for item in outcomes if item.strip()]
+                if clean_outcomes:
+                    summary_block = f"{clean_summary}\n\n### Outcomes\n\n{_format_bullets(clean_outcomes)}"
 
-        replace_sections: dict[str, str] = {"Summary & Outcomes": summary_block}
-        merge_sections: dict[str, list[str]] = {
-            "Activity Log": [f"{_format_ts(now)} [{clean_agent}]: Completed task."],
-        }
-        if lessons_learned:
-            clean_lessons = [redact_secrets(item.strip())[0] for item in lessons_learned if item.strip()]
-            if clean_lessons:
-                merge_sections["Lessons Learned"] = clean_lessons
-
-        updated_fm = record.frontmatter.model_copy(
-            update={
-                "type": "task",
-                "status": "completed",
-                "agents": _dedupe_append(record.frontmatter.agents, [clean_agent]),
-                "updated": now,
+            replace_sections: dict[str, str] = {"Summary & Outcomes": summary_block}
+            merge_sections: dict[str, list[str]] = {
+                "Activity Log": [f"{_format_ts(now)} [{clean_agent}]: Completed task."],
             }
-        )
-        updated_body = _upsert_sections(
-            record.body,
-            updated_fm.title,
-            replace=replace_sections,
-            merge_bullets=merge_sections,
-        )
+            if lessons_learned:
+                clean_lessons = [redact_secrets(item.strip())[0] for item in lessons_learned if item.strip()]
+                if clean_lessons:
+                    merge_sections["Lessons Learned"] = clean_lessons
 
-        self._atomic_write_text(dest_path, _render_note(updated_fm, updated_body))
-        if dest_path != record.path and record.path.exists():
-            record.path.unlink()
+            updated_fm = record.frontmatter.model_copy(
+                update={
+                    "type": "task",
+                    "status": "completed",
+                    "agents": _dedupe_append(record.frontmatter.agents, [clean_agent]),
+                    "updated": now,
+                }
+            )
+            updated_body = _upsert_sections(
+                record.body,
+                updated_fm.title,
+                replace=replace_sections,
+                merge_bullets=merge_sections,
+            )
 
-        rel_task_path = dest_path.relative_to(self.vault_path).as_posix()
-        self._append_project_completed_task(
-            project=updated_fm.project,
-            rel_task_path=rel_task_path,
-            title=updated_fm.title,
-            agent=clean_agent,
-            now=now,
-        )
-        return self._load_note(dest_path)
+            self._atomic_write_text(dest_path, _render_note(updated_fm, updated_body))
+            if dest_path != record.path and record.path.exists():
+                record.path.unlink()
+
+            rel_task_path = dest_path.relative_to(self.vault_path).as_posix()
+            self._append_project_completed_task(
+                project=updated_fm.project,
+                rel_task_path=rel_task_path,
+                title=updated_fm.title,
+                agent=clean_agent,
+                now=now,
+            )
+            return self._load_note(dest_path)
 
     def save_knowledge(
         self,
@@ -825,84 +870,85 @@ class VaultStore:
         supersedes: str | None = None,
     ) -> NoteRecord:
         """Save an evergreen knowledge note, optionally superseding an older note."""
-        now = _utc_now()
-        clean_title, _ = redact_secrets(title.strip())
-        clean_content, _ = redact_secrets(content.strip())
-        clean_agent, _ = redact_secrets(agent.strip())
+        with vault_lock(self.vault_path):
+            now = _utc_now()
+            clean_title, _ = redact_secrets(title.strip())
+            clean_content, _ = redact_secrets(content.strip())
+            clean_agent, _ = redact_secrets(agent.strip())
 
-        slug = _slugify(clean_title)
-        target = self._resolve_knowledge_target(category, slug)
+            slug = _slugify(clean_title)
+            target = self._resolve_knowledge_target(category, slug)
 
-        existing_ids: set[str] = set()
-        for existing in self.iter_notes(include_raw=False):
-            existing_ids.add(existing.frontmatter.id.lower())
-            existing_ids.add(existing.path.stem.lower())
+            existing_ids: set[str] = set()
+            for existing in self.iter_notes(include_raw=False):
+                existing_ids.add(existing.frontmatter.id.lower())
+                existing_ids.add(existing.path.stem.lower())
 
-        note_id = slug
-        if note_id.lower() in existing_ids or target.exists():
-            counter = 2
-            while (
-                f"{slug}-{counter}".lower() in existing_ids
-                or target.with_name(f"{slug}-{counter}.md").exists()
-            ):
-                counter += 1
-            note_id = f"{slug}-{counter}"
-            target = target.with_name(f"{note_id}.md")
+            note_id = slug
+            if note_id.lower() in existing_ids or target.exists():
+                counter = 2
+                while (
+                    f"{slug}-{counter}".lower() in existing_ids
+                    or target.with_name(f"{slug}-{counter}.md").exists()
+                ):
+                    counter += 1
+                note_id = f"{slug}-{counter}"
+                target = target.with_name(f"{note_id}.md")
 
-        old_record: NoteRecord | None = None
-        if supersedes:
-            old_record = self.get_note(supersedes)
-            self._assert_writable(old_record.path)
+            old_record: NoteRecord | None = None
+            if supersedes:
+                old_record = self.get_note(supersedes)
+                self._assert_writable(old_record.path)
 
-        project_link, _, _ = _project_parts(project)
-        cat_tag = _slugify(category) if category and category.strip() else ""
-        tag_items: list[str] = [cat_tag] if cat_tag and cat_tag != "note" else []
-        tag_items.extend(redact_secrets(t.strip())[0] for t in (tags or []) if t.strip())
-        merged_tags = _dedupe_append([], tag_items)
+            project_link, _, _ = _project_parts(project)
+            cat_tag = _slugify(category) if category and category.strip() else ""
+            tag_items: list[str] = [cat_tag] if cat_tag and cat_tag != "note" else []
+            tag_items.extend(redact_secrets(t.strip())[0] for t in (tags or []) if t.strip())
+            merged_tags = _dedupe_append([], tag_items)
 
-        related_links = [_format_wikilink(redact_secrets(item)[0]) for item in (links or []) if item.strip()]
-        if old_record is not None:
-            old_link = _format_wikilink(old_record.rel_path.removesuffix(".md"))
-            if old_link not in related_links:
-                related_links.append(old_link)
-        related_body = (
-            _format_bullets(related_links)
-            if related_links
-            else "- _Add `[[wikilinks]]` to related projects, tasks, or `[[raw/...]]` sources._"
-        )
-
-        fm = NoteFrontmatter(
-            id=note_id,
-            title=clean_title,
-            type="knowledge",
-            status="in-progress",
-            project=project_link,
-            agents=[clean_agent],
-            tags=merged_tags,
-            created=now,
-            updated=now,
-            supersedes=old_record.frontmatter.id if old_record is not None else None,
-        )
-        body = "\n\n".join(
-            [
-                f"# {clean_title}",
-                f"## Content\n\n{clean_content}",
-                f"## Related\n\n{related_body}",
-            ]
-        )
-        self._atomic_write_text(target, _render_note(fm, body))
-
-        if old_record is not None:
-            old_fm = old_record.frontmatter.model_copy(
-                update={
-                    "status": "superseded",
-                    "superseded_by": note_id,
-                    "updated": now,
-                }
+            related_links = [_format_wikilink(redact_secrets(item)[0]) for item in (links or []) if item.strip()]
+            if old_record is not None:
+                old_link = _format_wikilink(old_record.rel_path.removesuffix(".md"))
+                if old_link not in related_links:
+                    related_links.append(old_link)
+            related_body = (
+                _format_bullets(related_links)
+                if related_links
+                else "- _Add `[[wikilinks]]` to related projects, tasks, or `[[raw/...]]` sources._"
             )
-            self._atomic_write_text(old_record.path, _render_note(old_fm, old_record.body))
 
-        return self._load_note(target)
+            fm = NoteFrontmatter(
+                id=note_id,
+                title=clean_title,
+                type="knowledge",
+                status="in-progress",
+                project=project_link,
+                agents=[clean_agent],
+                tags=merged_tags,
+                created=now,
+                updated=now,
+                supersedes=old_record.frontmatter.id if old_record is not None else None,
+            )
+            body = "\n\n".join(
+                [
+                    f"# {clean_title}",
+                    f"## Content\n\n{clean_content}",
+                    f"## Related\n\n{related_body}",
+                ]
+            )
+            self._atomic_write_text(target, _render_note(fm, body))
+
+            if old_record is not None:
+                old_fm = old_record.frontmatter.model_copy(
+                    update={
+                        "status": "superseded",
+                        "superseded_by": note_id,
+                        "updated": now,
+                    }
+                )
+                self._atomic_write_text(old_record.path, _render_note(old_fm, old_record.body))
+
+            return self._load_note(target)
 
     def get_note(self, path_or_id: str, section: str | None = None) -> NoteRecord:
         """Load a note by relative/absolute vault path, frontmatter id, or stem."""
@@ -916,13 +962,14 @@ class VaultStore:
 
         if has_path_sep:
             raw_target = candidate_path if candidate_path.is_absolute() else (self.vault_path / query.replace("\\", "/"))
-            resolved = self._assert_inside_vault(raw_target)
-            if resolved.is_file():
-                record = self._load_note(resolved)
-            elif resolved.suffix != ".md":
-                md_candidate = self._assert_inside_vault(resolved.with_suffix(".md"))
-                if md_candidate.is_file():
-                    record = self._load_note(md_candidate)
+            if raw_target.suffix == "":
+                resolved_md = self._assert_readable_note(raw_target.with_suffix(".md"))
+                if resolved_md.is_file():
+                    record = self._load_note(resolved_md)
+            else:
+                resolved = self._assert_readable_note(raw_target)
+                if resolved.is_file():
+                    record = self._load_note(resolved)
         else:
             all_notes = self.iter_notes(include_raw=True)
             stem_query = query[:-3] if query.lower().endswith(".md") and len(query) > 3 else query
@@ -954,15 +1001,28 @@ class VaultStore:
                 return record.model_copy(update={"body": content})
         raise KeyError(f"Section {section!r} not found in {record.rel_path}")
 
+    def _is_scannable_note(self, path: Path, folder_root: Path) -> bool:
+        if not path.is_file() or _is_temp_file(path):
+            return False
+        try:
+            resolved = self._assert_inside_vault(path)
+        except PermissionError:
+            return False
+        if not resolved.is_relative_to(folder_root):
+            return False
+        if self._has_dot_segment(resolved):
+            return False
+        return resolved.suffix.lower() == ".md"
+
     def list_active(self) -> list[NoteRecord]:
         """Return all active task notes sorted by most recently updated first."""
-        active_dir = self.vault_path / "active"
+        active_dir = (self.vault_path / "active").resolve()
         if not active_dir.is_dir():
             return []
         notes = [
             self._load_note(path)
             for path in active_dir.rglob("*.md")
-            if path.is_file() and not _is_temp_file(path)
+            if self._is_scannable_note(path, active_dir)
         ]
         notes.sort(key=lambda n: (n.frontmatter.updated, n.frontmatter.id), reverse=True)
         return notes
@@ -972,11 +1032,11 @@ class VaultStore:
         folders = (*_CONTENT_DIRS, "raw") if include_raw else _CONTENT_DIRS
         notes: list[NoteRecord] = []
         for folder in folders:
-            folder_path = self.vault_path / folder
+            folder_path = (self.vault_path / folder).resolve()
             if not folder_path.is_dir():
                 continue
             for md_path in sorted(folder_path.rglob("*.md")):
-                if md_path.is_file() and not _is_temp_file(md_path):
+                if self._is_scannable_note(md_path, folder_path):
                     notes.append(self._load_note(md_path))
         notes.sort(key=lambda n: n.rel_path)
         return notes

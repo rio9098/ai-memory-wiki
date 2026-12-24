@@ -238,7 +238,7 @@ class VaultLinter:
 
         if write_report:
             report_path = self.vault.vault_path / _LINT_REPORT_REL_PATH
-            self.vault._atomic_write_text(report_path, _render_report(report, now))
+            self.vault._atomic_write_text(report_path, _render_report(report, now), allow_index=True)
 
         return report
 

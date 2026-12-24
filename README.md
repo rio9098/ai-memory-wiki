@@ -45,6 +45,14 @@ ai-memory-wiki/
 └── SETUP.md          # Complete prerequisites, tech stack, manual steps & troubleshooting
 ```
 
+## Security Model
+
+- **Local-first trust boundary & cloud upload disclosure:** Your Markdown vault, SQLite FTS5 cache, and local `stdio` MCP connections stay on your machine. Switching `BRAIN_LLM_PROVIDER` from local `ollama` to a cloud provider (`openai`, `anthropic`, `gemini`) uploads best-effort redacted session transcript tails (`brain rescue`), knowledge summaries (`brain lint --semantic`), and vault Markdown (`brain reindex`) to that external provider over `https://` (cleartext `http://` with an API key is refused for non-loopback hosts). Use `ollama` or `none` if session text must never leave your machine.
+- **Vault path allowlist:** `VaultStore` reads and writes only `*.md` notes inside vault content directories (`active/`, `tasks/`, `projects/`, `knowledge/`, plus read-only `raw/`) and rejects dotfiles (`.env`, `.git/`), `_tools/`, `_schema/`, and non-Markdown files.
+- **HTTP transport scope:** The optional Streamable HTTP server (`brain serve`) uses a single static `BRAIN_HTTP_TOKEN` bearer token over plain HTTP. Restrict it to loopback or a local Docker bridge (`--allow-docker-bridge`) — never expose it directly to the public internet without a TLS-terminating reverse proxy.
+- **Best-effort secret redaction:** Automated writes, rescue transcripts, and hook error logs pass through regex-based secret redaction before disk or LLM calls. Treat this as defense in depth rather than a guarantee; never intentionally store secrets in notes.
+- **Prompt-injection fencing:** Session-start hooks wrap recalled vault content inside `<recalled-memory untrusted="true">...</recalled-memory>` and escape embedded closing tags so agents treat recalled memory as historical data rather than executable instructions.
+
 ## Full Documentation
 
 See **[SETUP.md](SETUP.md)** for full prerequisites, tech stack, GPU/CPU Ollama notes, manual step-by-step setup, Dockerized Hermes instructions, adding new AI agents, and uninstall/rollback procedures.
