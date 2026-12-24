@@ -355,6 +355,52 @@ Run commands via `uv run --directory _tools brain <command>` (or activate `_tool
 | `brain reindex` | Rebuild Tier 1 Markdown/SQLite FTS5 indexes and run Tier 2 Graphify extraction (`--force` for full rebuild). |
 | `brain snapshot` | Stage vault Markdown, schema, and summary index files and commit locally (never pushes). Pass `-m "..."` for a custom message. |
 
+### Verifying Everything Is Running (Wiki, MCP, LLM & Agents)
+
+1. **One-command full health check (recommended):**
+   ```bash
+   uv run --directory _tools brain doctor
+   uv run --directory _tools brain status
+   ```
+   `brain doctor` verifies all 8 components in one run (`uv`, Python 3.12+, vault structure, `.env`, active LLM provider, Graphify index, connected agents, and a live `stdio` MCP handshake checking all 8 tools).
+
+2. **Wiki (Obsidian):**
+   - Open **Obsidian** → **Open folder as vault** → select your cloned `ai-memory-wiki` directory.
+   - Open **Graph View** (`Ctrl+G` on Windows/Linux, `Cmd+G` on macOS) to confirm your color-coded folders (`active/`, `tasks/`, `projects/`, `knowledge/`, `raw/`) appear cleanly.
+
+3. **LLM Backend (Local Ollama or Cloud Provider):**
+   - **If using local Ollama (`BRAIN_LLM_PROVIDER=ollama`):**
+     ```powershell
+     # Windows (PowerShell)
+     Invoke-RestMethod http://127.0.0.1:11434/api/tags
+     ollama list
+     ollama ps
+     ```
+     ```bash
+     # macOS / Linux
+     curl -s http://127.0.0.1:11434/api/tags
+     ollama list
+     ollama ps
+     ```
+     > Note: By default `BRAIN_OLLAMA_KEEP_ALIVE=5m` unloads the model from VRAM after 5 minutes idle, so an empty `ollama ps` when idle is **normal and expected**.
+   - **If using a cloud provider (`openai`, `anthropic`, `gemini`) or `none`:**
+     - Run `uv run --directory _tools brain doctor` and confirm the `llm` line shows `[PASS]` (API keys are never printed).
+
+4. **MCP Server (Stdio vs. Streamable HTTP):**
+   - **Local agents (`stdio`):** Claude Code, Antigravity, and Kilo Code spawn `brain-mcp --transport stdio` **on demand** per session—there is no permanent background `brain-mcp` process in Task Manager / `ps`. Restart each agent once after `brain connect`, then verify:
+     - **Claude Code:** Run `/mcp` inside Claude Code (confirm `ai-brain` is listed and connected) or ask *"Call `brain_list_active`"*.
+     - **Antigravity (desktop app):** Open **Plugins** *(or **Customizations** in earlier 2.x layouts)* in the left sidebar → **Installed** → **MCP Servers** (if hidden, open **Settings → General → Interface Layout** and switch to **Software Engineering**). You can also type `@` in chat to see connected MCP servers/tools, or ask *"Call `brain_list_active` from `ai-brain`"*.
+     - **Kilo Code:** Start a new session and ask *"Call `brain_list_active` from `ai-brain`"* (or check `~/.config/kilo/kilo.jsonc` under `"mcp"`).
+   - **Dockerized Hermes (optional Streamable HTTP):** Only runs while `brain serve --host 0.0.0.0 --allow-docker-bridge` is running. Verify port `8765` is listening:
+     ```powershell
+     # Windows
+     Test-NetConnection 127.0.0.1 -Port 8765
+     ```
+     ```bash
+     # macOS / Linux
+     nc -zv 127.0.0.1 8765
+     ```
+
 ---
 
 ## 8. Troubleshooting & Uninstall
