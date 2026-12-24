@@ -349,6 +349,32 @@ async def test_mcp_save_knowledge_protects_raw_immutability(tmp_vault: Path) -> 
     assert raw_file.read_text(encoding="utf-8") == original_content
 
 
+@pytest.mark.asyncio
+async def test_mcp_blocks_reading_or_superseding_env_and_non_content_files(tmp_vault: Path) -> None:
+    env_file = tmp_vault / ".env"
+    env_original = "BRAIN_HTTP_TOKEN=secret-http-token\nBRAIN_LLM_API_KEY=sk-secret-api-key\n"
+    env_file.write_text(env_original, encoding="utf-8")
+
+    server = create_mcp_server(BrainConfig(vault_path=tmp_vault))
+
+    with pytest.raises(Exception, match="Refusing to read"):
+        await server.call_tool("brain_get_note", {"path_or_id": "./.env"})
+
+    with pytest.raises(Exception, match="Refusing to read"):
+        await server.call_tool(
+            "brain_save_knowledge",
+            {
+                "title": "Corrupt Env",
+                "category": "gotchas",
+                "content": "Must never touch .env",
+                "agent": "hermes",
+                "supersedes": "./.env",
+            },
+        )
+
+    assert env_file.read_text(encoding="utf-8") == env_original
+
+
 def test_stdio_transport_clean_handshake(tmp_vault: Path) -> None:
     requests = "\n".join(
         [

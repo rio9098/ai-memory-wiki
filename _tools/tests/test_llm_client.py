@@ -617,3 +617,71 @@ def test_cli_doctor_and_status_cloud_and_none_without_leaking_keys(
     doc_warn = runner.invoke(app, ["doctor"])
     assert doc_warn.exit_code == 0, doc_warn.output
     assert "[WARN] llm:" in doc_warn.output
+
+
+def test_cloud_clients_refuse_remote_cleartext_http_but_allow_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network_called = False
+
+    def fail_network(*args: Any, **kwargs: Any) -> Any:
+        nonlocal network_called
+        network_called = True
+        raise AssertionError("Must not send API keys over cleartext remote http://")
+
+    monkeypatch.setattr(httpx, "post", fail_network)
+    monkeypatch.setattr(httpx, "get", fail_network)
+
+    insecure_clients = [
+        OpenAICompatibleClient(
+            base_url="http://openrouter.ai/api/v1",
+            model="openai/gpt-5.4-mini",
+            api_key="sk-secret",
+        ),
+        AnthropicClient(
+            base_url="http://api.anthropic.com",
+            model="claude-haiku-5-5",
+            api_key="sk-ant-secret",
+        ),
+        GeminiClient(
+            base_url="http://generativelanguage.googleapis.com/v1beta",
+            model="gemini-3.8-flash",
+            api_key="AIza-secret",
+        ),
+    ]
+
+    for client in insecure_clients:
+        assert client.is_available() is False
+        assert client.generate("hello") is None
+        level, detail = client.status_summary()
+        assert level == "WARN"
+        assert "cleartext http://" in detail
+        assert "secret" not in detail
+
+    assert network_called is False
+
+    # Loopback http:// with an API key remains allowed.
+    seen: list[dict[str, Any]] = []
+
+    def ok_get(url: str, *, headers: dict[str, str] | None = None, timeout: float = 0) -> _FakeResponse:
+        seen.append({"method": "GET", "url": url, "headers": headers or {}})
+        return _FakeResponse(200, {"data": []})
+
+    def ok_post(
+        url: str, *, json: dict[str, Any], headers: dict[str, str], timeout: float
+    ) -> _FakeResponse:
+        seen.append({"method": "POST", "url": url, "headers": headers})
+        return _FakeResponse(200, {"choices": [{"message": {"content": "local-ok"}}]})
+
+    monkeypatch.setattr(httpx, "get", ok_get)
+    monkeypatch.setattr(httpx, "post", ok_post)
+
+    local_with_key = OpenAICompatibleClient(
+        base_url="http://127.0.0.1:1234/v1",
+        model="local-model",
+        api_key="local-dev-key",
+    )
+    assert local_with_key.is_available() is True
+    assert local_with_key.generate("ping") == "local-ok"
+    assert any(call["headers"].get("Authorization") == "Bearer local-dev-key" for call in seen)
+

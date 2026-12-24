@@ -452,9 +452,19 @@ def _format_wikilink(link: str) -> str:
 class VaultStore:
     """Safe, atomic read/write layer over an Obsidian Markdown vault."""
 
+    _WRITABLE_CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge")
+    _READABLE_CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge", "raw")
+
     def __init__(self, vault_path: Path) -> None:
         self.vault_path = Path(vault_path).expanduser().resolve()
         self._raw_dir = (self.vault_path / "raw").resolve()
+        self._index_dir = (self.vault_path / "_index").resolve()
+        self._writable_dirs: tuple[Path, ...] = tuple(
+            (self.vault_path / name).resolve() for name in self._WRITABLE_CONTENT_DIRS
+        )
+        self._readable_dirs: tuple[Path, ...] = tuple(
+            (self.vault_path / name).resolve() for name in self._READABLE_CONTENT_DIRS
+        )
 
     def _assert_inside_vault(self, target: Path) -> Path:
         resolved = target.resolve()
@@ -462,10 +472,35 @@ class VaultStore:
             raise PermissionError(f"Path escapes vault root: {target}")
         return resolved
 
-    def _assert_writable(self, target: Path) -> Path:
+    def _has_dot_segment(self, resolved: Path) -> bool:
+        rel_parts = resolved.relative_to(self.vault_path).parts
+        return any(part.startswith(".") for part in rel_parts)
+
+    def _assert_readable_note(self, target: Path) -> Path:
+        resolved = self._assert_inside_vault(target)
+        if self._has_dot_segment(resolved):
+            raise PermissionError(f"Refusing to read dotfile or hidden path: {target}")
+        if resolved.suffix.lower() != ".md":
+            raise PermissionError(f"Refusing to read non-Markdown file: {target}")
+        if not any(resolved.is_relative_to(allowed) for allowed in self._readable_dirs):
+            raise PermissionError(
+                f"Refusing to read outside vault content directories (active/tasks/projects/knowledge/raw): {target}"
+            )
+        return resolved
+
+    def _assert_writable(self, target: Path, *, allow_index: bool = False) -> Path:
         resolved = self._assert_inside_vault(target)
         if resolved == self._raw_dir or resolved.is_relative_to(self._raw_dir):
             raise PermissionError(f"Refusing to write inside immutable raw/ directory: {target}")
+        if self._has_dot_segment(resolved):
+            raise PermissionError(f"Refusing to write dotfile or hidden path: {target}")
+        if resolved.suffix.lower() != ".md":
+            raise PermissionError(f"Refusing to write non-Markdown file: {target}")
+        allowed_dirs = self._writable_dirs + ((self._index_dir,) if allow_index else ())
+        if not any(resolved.is_relative_to(allowed) for allowed in allowed_dirs):
+            raise PermissionError(
+                f"Refusing to write outside writable vault directories (active/tasks/projects/knowledge): {target}"
+            )
         return resolved
 
     def _assert_active_task(self, record: NoteRecord) -> Path:
@@ -477,8 +512,8 @@ class VaultStore:
             )
         return resolved
 
-    def _atomic_write_text(self, target: Path, content: str) -> str:
-        resolved = self._assert_writable(target)
+    def _atomic_write_text(self, target: Path, content: str, *, allow_index: bool = False) -> str:
+        resolved = self._assert_writable(target, allow_index=allow_index)
         redacted, _ = redact_secrets(content)
         redacted = _quote_bare_redacted_yaml(redacted)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -922,13 +957,14 @@ class VaultStore:
 
         if has_path_sep:
             raw_target = candidate_path if candidate_path.is_absolute() else (self.vault_path / query.replace("\\", "/"))
-            resolved = self._assert_inside_vault(raw_target)
-            if resolved.is_file():
-                record = self._load_note(resolved)
-            elif resolved.suffix != ".md":
-                md_candidate = self._assert_inside_vault(resolved.with_suffix(".md"))
-                if md_candidate.is_file():
-                    record = self._load_note(md_candidate)
+            if raw_target.suffix == "":
+                resolved_md = self._assert_readable_note(raw_target.with_suffix(".md"))
+                if resolved_md.is_file():
+                    record = self._load_note(resolved_md)
+            else:
+                resolved = self._assert_readable_note(raw_target)
+                if resolved.is_file():
+                    record = self._load_note(resolved)
         else:
             all_notes = self.iter_notes(include_raw=True)
             stem_query = query[:-3] if query.lower().endswith(".md") and len(query) > 3 else query

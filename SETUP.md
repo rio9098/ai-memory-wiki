@@ -39,7 +39,9 @@ Ollama is optional — you can use **local Ollama**, **any cloud LLM provider** 
 
 ### Choosing Your LLM Provider (Local Ollama, Cloud APIs, or Zero-LLM)
 
-All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zero extra packages** regardless of provider. Secrets detected in transcripts and notes are redacted locally **before** any prompt leaves Python (still, choose `ollama` or `none` if no redacted excerpts may leave your machine).
+All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zero extra packages** regardless of provider.
+
+> **Privacy note when using cloud providers:** The default `ollama` backend keeps 100% of your data on your machine. If you switch `BRAIN_LLM_PROVIDER` to a cloud provider (`openai`, `anthropic`, or `gemini`), `brain rescue` uploads redacted session transcript tails, `brain lint --semantic` uploads redacted knowledge note summaries, and `brain reindex` sends vault Markdown to that provider. Secret redaction is best-effort regex-based — stay on `ollama` or `none` if session text must never leave your machine. Remote cloud base URLs must use `https://` (cleartext `http://` with an API key is refused except on loopback hosts).
 
 | Provider (`BRAIN_LLM_PROVIDER`) | Works With | Standard Env Key Fallbacks | Notes |
 | --- | --- | --- | --- |

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 import yaml
 
 from brain_wiki.config import BrainConfig
+from brain_wiki.vault import _replace_with_retry, _unique_temp_path
 
 _SERVER_KEY_DEFAULT = "ai-brain"
 _YAML_SERVER_KEY_DEFAULT = "ai_brain"
@@ -445,8 +446,17 @@ class AgentConnectorManager:
                 backup = _backup_file(target)
                 entry["backup"] = str(backup)
             target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("w", encoding="utf-8", newline="\n") as handle:
-                handle.write(content)
+            tmp_path = _unique_temp_path(target)
+            try:
+                with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _replace_with_retry(tmp_path, target)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
         actions.append(entry)
         return True
 

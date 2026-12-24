@@ -75,6 +75,15 @@ def _is_loopback_url(url: str) -> bool:
     return bool(mapped is not None and mapped.is_loopback)
 
 
+def _is_insecure_remote_http(url: str) -> bool:
+    """Return True when ``url`` uses cleartext ``http://`` for a non-loopback host."""
+    try:
+        scheme = (urlparse(url).scheme or "").strip().lower()
+    except ValueError:
+        return False
+    return scheme == "http" and not _is_loopback_url(url)
+
+
 def _safe_url_label(url: str) -> str:
     """Format a URL for display without userinfo, query strings, or fragments."""
     try:
@@ -82,7 +91,7 @@ def _safe_url_label(url: str) -> str:
     except ValueError:
         return "<invalid-url>"
     if not parsed.scheme or not parsed.netloc:
-        return url
+        return "<invalid-url>"
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -113,7 +122,7 @@ class OpenAICompatibleClient:
         return headers
 
     def is_available(self) -> bool:
-        """Probe loopback ``/models``; for remote URLs check API key presence without network calls."""
+        """Probe loopback ``/models``; for remote URLs require HTTPS + API key without network calls."""
         if _is_loopback_url(self.base_url):
             headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
             try:
@@ -126,6 +135,8 @@ class OpenAICompatibleClient:
             except (httpx.HTTPError, ValueError, OSError):
                 return False
             return True
+        if _is_insecure_remote_http(self.base_url):
+            return False
         return bool(self.api_key)
 
     def model_installed(self) -> bool:
@@ -139,6 +150,11 @@ class OpenAICompatibleClient:
             if self.is_available():
                 return ("PASS", f"openai ({self.model} @ {label})")
             return ("WARN", f"openai local server offline at {label} (Tier 1 & raw-fallback active)")
+        if _is_insecure_remote_http(self.base_url):
+            return (
+                "WARN",
+                f"openai refusing cleartext http:// remote URL ({label}); use https:// or a loopback host",
+            )
         if self.api_key:
             return ("PASS", f"openai ({self.model} @ {label}, API key configured)")
         return (
@@ -154,6 +170,8 @@ class OpenAICompatibleClient:
         json_mode: bool = False,
     ) -> str | None:
         """Call ``POST {base_url}/chat/completions`` with a single 400 fallback for ``response_format``."""
+        if self.api_key and _is_insecure_remote_http(self.base_url):
+            return None
         messages: list[dict[str, str]] = []
         if system is not None:
             messages.append({"role": "system", "content": system})
@@ -222,7 +240,9 @@ class AnthropicClient:
         self.timeout = timeout
 
     def is_available(self) -> bool:
-        """Return True when an Anthropic API key is configured (no network call)."""
+        """Return True when an Anthropic API key is configured over a safe URL (no network call)."""
+        if _is_insecure_remote_http(self.base_url):
+            return False
         return bool(self.api_key)
 
     def model_installed(self) -> bool:
@@ -232,6 +252,11 @@ class AnthropicClient:
     def status_summary(self) -> tuple[Literal["PASS", "WARN"], str]:
         """Return a secret-free ``(level, detail)`` summary for doctor/status output."""
         label = _safe_url_label(self.base_url)
+        if _is_insecure_remote_http(self.base_url):
+            return (
+                "WARN",
+                f"anthropic refusing cleartext http:// remote URL ({label}); use https:// or a loopback host",
+            )
         if self.api_key:
             return ("PASS", f"anthropic ({self.model} @ {label}, API key configured)")
         return (
@@ -247,7 +272,7 @@ class AnthropicClient:
         json_mode: bool = False,
     ) -> str | None:
         """Call ``POST {base_url}/v1/messages`` and return joined text blocks."""
-        if not self.api_key:
+        if not self.api_key or _is_insecure_remote_http(self.base_url):
             return None
 
         payload: dict[str, object] = {
@@ -315,7 +340,9 @@ class GeminiClient:
         self.timeout = timeout
 
     def is_available(self) -> bool:
-        """Return True when a Gemini API key is configured (no network call)."""
+        """Return True when a Gemini API key is configured over a safe URL (no network call)."""
+        if _is_insecure_remote_http(self.base_url):
+            return False
         return bool(self.api_key)
 
     def model_installed(self) -> bool:
@@ -325,6 +352,11 @@ class GeminiClient:
     def status_summary(self) -> tuple[Literal["PASS", "WARN"], str]:
         """Return a secret-free ``(level, detail)`` summary for doctor/status output."""
         label = _safe_url_label(self.base_url)
+        if _is_insecure_remote_http(self.base_url):
+            return (
+                "WARN",
+                f"gemini refusing cleartext http:// remote URL ({label}); use https:// or a loopback host",
+            )
         if self.api_key:
             return ("PASS", f"gemini ({self.model} @ {label}, API key configured)")
         return (
@@ -340,7 +372,7 @@ class GeminiClient:
         json_mode: bool = False,
     ) -> str | None:
         """Call ``POST {base_url}/models/{model}:generateContent`` with API key in header."""
-        if not self.api_key:
+        if not self.api_key or _is_insecure_remote_http(self.base_url):
             return None
 
         payload: dict[str, object] = {

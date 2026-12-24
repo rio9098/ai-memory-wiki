@@ -539,3 +539,90 @@ def test_vault_lock_is_reentrant_same_thread_and_excludes_other_processes(tmp_va
             proc.kill()
             proc.wait(timeout=5.0)
 
+
+def test_vault_blocks_reads_and_writes_outside_content_markdown_directories(tmp_vault: Path) -> None:
+    from brain_wiki.linter import VaultLinter
+
+    store = VaultStore(tmp_vault)
+
+    # Seed sensitive & non-content files inside the vault root.
+    env_file = tmp_vault / ".env"
+    env_original = "BRAIN_HTTP_TOKEN=super-secret-http-token\nBRAIN_LLM_API_KEY=sk-secret-key\n"
+    env_file.write_text(env_original, encoding="utf-8")
+
+    pyproject = tmp_vault / "_tools" / "pyproject.toml"
+    pyproject.parent.mkdir(parents=True, exist_ok=True)
+    pyproject.write_text("[project]\nname = 'brain-wiki'\n", encoding="utf-8")
+
+    agents_yaml = tmp_vault / "_schema" / "agents.yaml"
+    agents_yaml.parent.mkdir(parents=True, exist_ok=True)
+    agents_yaml.write_text("claude: {}\n", encoding="utf-8")
+
+    git_config = tmp_vault / ".git" / "config"
+    git_config.parent.mkdir(parents=True, exist_ok=True)
+    git_config.write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+
+    readme = tmp_vault / "README.md"
+    readme.write_text("# Vault README\n", encoding="utf-8")
+
+    active_index = tmp_vault / "_index" / "ACTIVE.md"
+    active_index.parent.mkdir(parents=True, exist_ok=True)
+    active_index.write_text("# Active Index\n", encoding="utf-8")
+
+    hidden_md = tmp_vault / "active" / ".hidden.md"
+    hidden_md.write_text("# Hidden\n", encoding="utf-8")
+
+    non_md_in_knowledge = tmp_vault / "knowledge" / "script.py"
+    non_md_in_knowledge.write_text("print('hi')\n", encoding="utf-8")
+
+    # Every non-content, hidden, or non-.md path with a separator raises PermissionError.
+    for blocked in (
+        "./.env",
+        ".\\.env",
+        "_tools/pyproject.toml",
+        "_schema/agents.yaml",
+        ".git/config",
+        "_index/ACTIVE.md",
+        "./README.md",
+        "active/.hidden.md",
+        "knowledge/script.py",
+        str(env_file),
+    ):
+        with pytest.raises(PermissionError, match="Refusing to read"):
+            store.get_note(blocked)
+
+    # Bare ".env" (no separator) never leaks via ID/stem scan either.
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        store.get_note(".env")
+
+    # Superseding .env or non-content files fails without mutating them.
+    for target in ("./.env", "_tools/pyproject.toml", "_schema/agents.yaml", "_index/ACTIVE.md"):
+        with pytest.raises(PermissionError):
+            store.save_knowledge(
+                title="Tamper Attempt",
+                category="gotchas",
+                content="Should not modify target.",
+                agent="claude",
+                supersedes=target,
+            )
+
+    assert env_file.read_text(encoding="utf-8") == env_original
+    assert pyproject.read_text(encoding="utf-8") == "[project]\nname = 'brain-wiki'\n"
+    assert agents_yaml.read_text(encoding="utf-8") == "claude: {}\n"
+
+    # Direct writes to non-content or non-.md files are blocked by _assert_writable.
+    for bad_write in (env_file, pyproject, readme, active_index, hidden_md, non_md_in_knowledge):
+        with pytest.raises(PermissionError):
+            store._atomic_write_text(bad_write, "overwrite")
+
+    # Legitimate read of raw/*.md and linter write to _index/LINT_REPORT.md still work.
+    raw_note = tmp_vault / "raw" / "paper.md"
+    raw_note.write_text("# Source Paper\n\nImmutable reference.\n", encoding="utf-8")
+    loaded_raw = store.get_note("raw/paper.md")
+    assert "Immutable reference." in loaded_raw.body
+
+    report = VaultLinter(store).lint(write_report=True)
+    assert report is not None
+    assert (tmp_vault / "_index" / "LINT_REPORT.md").is_file()
+
+

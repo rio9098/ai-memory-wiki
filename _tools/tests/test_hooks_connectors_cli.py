@@ -752,3 +752,33 @@ def test_hook_logs_exception_to_hooks_log_and_fails_open(
     assert "sk-proj-1234567890abcdefghijklmnop" not in lines[0]
     assert "[REDACTED]" in lines[0]
 
+
+def test_connector_writes_are_atomic_and_clean_up_temp_on_failure(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain_wiki import connectors as connectors_mod
+
+    fake_home = tmp_path / "atomic-home"
+    claude_json = fake_home / ".claude.json"
+    original_payload = {"theme": "dark", "mcpServers": {"keep": {"command": "keep-cmd"}}}
+    _write_json(claude_json, original_payload)
+    original_text = claude_json.read_text(encoding="utf-8")
+
+    seen_tmp_paths: list[Path] = []
+
+    def fail_replace(src: Path, dst: Path) -> None:
+        seen_tmp_paths.append(Path(src))
+        raise OSError("simulated crash during rename")
+
+    monkeypatch.setattr(connectors_mod, "_replace_with_retry", fail_replace)
+
+    mgr = AgentConnectorManager(BrainConfig(vault_path=tmp_vault), home_dir=fake_home)
+    with pytest.raises(OSError, match="simulated crash"):
+        mgr.connect("claude", dry_run=False, install_hooks=False)
+
+    # Original host config file remains completely intact and temp file was cleaned up.
+    assert claude_json.read_text(encoding="utf-8") == original_text
+    assert len(seen_tmp_paths) == 1
+    assert not seen_tmp_paths[0].exists()
+
+
