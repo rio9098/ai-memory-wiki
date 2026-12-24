@@ -867,6 +867,3 @@ def test_cli_version_flag_reports_package_version() -> None:
     assert res.exit_code == 0, res.output
     assert res.output.strip().startswith("brain-wiki ")
 
-
-
-

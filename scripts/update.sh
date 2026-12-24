@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Safe, idempotent updater for existing ai-memory-wiki installations (macOS & Linux).
 # Pulls updates from Git without overwriting .env or personal vault notes,
-# only runs `uv sync --locked` when dependency files change, refreshes agent
-# connectors/hooks when schema or connector files change, and verifies the
-# environment with `brain doctor`.
+# verifies `_tools/.venv` directly against `uv.lock` (`uv sync --locked --check`)
+# so missed or previously failed syncs are always repaired, refreshes agent
+# connectors/hooks idempotently, and verifies the environment with `brain doctor`.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VAULT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -15,7 +15,6 @@ VENV_DIR="${TOOLS_DIR}/.venv"
 REF=""
 FORCE_SYNC=0
 SKIP_CONNECT=0
-FORCE_CONNECT=0
 SKIP_DOCTOR=0
 DRY_RUN=0
 
@@ -24,12 +23,13 @@ usage() {
 Usage: ./scripts/update.sh [options]
 
 Options:
-  --ref <ref>      Optional Git branch or release tag to update to (e.g. v0.2.0).
-                   When omitted, fast-forwards the current branch with `git pull --ff-only`.
-  --force-sync     Run `uv sync --locked` even if pyproject.toml and uv.lock did not change.
+  --ref <ref>      Optional Git branch or release tag to update to (e.g. v0.2.0 or main).
+                   Checking out a tag enters detached HEAD; pass `--ref main` later to
+                   return to main. When omitted, fast-forwards the current branch with
+                   `git pull --ff-only`.
+  --force-sync     Run `uv sync --locked` even if `uv sync --locked --check` reports the
+                   environment already matches `uv.lock`.
   --skip-connect   Skip refreshing agent MCP configs, skills, and hooks.
-  --force-connect  Run `brain connect --auto` and `brain connect hermes` even if connector
-                   and schema files did not change.
   --skip-doctor    Skip running `brain doctor` at the end of the update.
   --dry-run        Preview planned actions with zero mutations to Git, .venv, or agent configs.
   -h, --help       Show this help message and exit.
@@ -60,10 +60,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-connect)
             SKIP_CONNECT=1
-            shift
-            ;;
-        --force-connect)
-            FORCE_CONNECT=1
             shift
             ;;
         --skip-doctor)
@@ -145,6 +141,8 @@ if [[ -n "${DIRTY_TRACKED}" ]]; then
     while IFS= read -r line; do
         [[ -z "${line}" ]] && continue
         rel="${line:3}"
+        rel="${rel#\"}"
+        rel="${rel%\"}"
         if [[ "${rel}" != .obsidian/* ]]; then
             ONLY_OBSIDIAN=0
             break
@@ -162,7 +160,7 @@ OLD_HEAD="$(git -C "${VAULT_ROOT}" rev-parse HEAD)"
 CURRENT_BRANCH="$(git -C "${VAULT_ROOT}" symbolic-ref --short -q HEAD || true)"
 
 if [[ -z "${REF}" && -z "${CURRENT_BRANCH}" ]]; then
-    echo "Error: Repository is in detached HEAD state. Checkout a branch (e.g. 'git checkout main') or pass --ref <branch-or-tag>." >&2
+    echo "Error: Repository is in detached HEAD state. Run './scripts/update.sh --ref main' (or 'git switch main') to return to a branch, or pass --ref <branch-or-tag>." >&2
     exit 1
 fi
 
@@ -175,12 +173,11 @@ fi
 # Step 2: Fetch and update Git repository
 log_step "Step 2/6: Fetching and applying Git updates"
 NEW_HEAD="${OLD_HEAD}"
-CHANGED_FILES=""
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] Would run: git -C \"${VAULT_ROOT}\" fetch --tags origin"
     if [[ -n "${REF}" ]]; then
-        echo "[dry-run] Would checkout/update ref: ${REF}"
+        echo "[dry-run] Would switch/update to ref: ${REF}"
     else
         echo "[dry-run] Would run: git -C \"${VAULT_ROOT}\" pull --ff-only"
     fi
@@ -189,17 +186,18 @@ else
     if [[ -n "${REF}" ]]; then
         if git -C "${VAULT_ROOT}" show-ref --verify --quiet "refs/remotes/origin/${REF}"; then
             if git -C "${VAULT_ROOT}" show-ref --verify --quiet "refs/heads/${REF}"; then
-                git -C "${VAULT_ROOT}" checkout "${REF}"
+                git -C "${VAULT_ROOT}" switch "${REF}"
                 git -C "${VAULT_ROOT}" merge --ff-only "origin/${REF}"
             else
-                git -C "${VAULT_ROOT}" checkout -b "${REF}" --track "origin/${REF}"
+                git -C "${VAULT_ROOT}" switch -c "${REF}" --track "origin/${REF}"
             fi
         else
             if ! git -C "${VAULT_ROOT}" rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
                 echo "Error: Git ref not found: '${REF}'." >&2
                 exit 1
             fi
-            git -C "${VAULT_ROOT}" checkout "${REF}"
+            git -C "${VAULT_ROOT}" switch --detach "${REF}"
+            echo "Checked out detached ref '${REF}'. Run './scripts/update.sh --ref main' later to return to main."
         fi
     else
         if ! git -C "${VAULT_ROOT}" pull --ff-only; then
@@ -210,26 +208,15 @@ else
 
     NEW_HEAD="$(git -C "${VAULT_ROOT}" rev-parse HEAD)"
     if [[ "${OLD_HEAD}" != "${NEW_HEAD}" ]]; then
-        CHANGED_FILES="$(git -C "${VAULT_ROOT}" diff --name-only "${OLD_HEAD}" "${NEW_HEAD}")"
-        CHANGED_COUNT="$(printf '%s\n' "${CHANGED_FILES}" | grep -c '.' || true)"
+        CHANGED_COUNT="$(git -C "${VAULT_ROOT}" diff --name-only "${OLD_HEAD}" "${NEW_HEAD}" | grep -c '.' || true)"
         echo "Updated: ${OLD_HEAD:0:7} -> ${NEW_HEAD:0:7} (${CHANGED_COUNT} file(s) changed)"
     else
         echo "Already up to date at ${NEW_HEAD:0:7}."
     fi
 fi
 
-# Step 3: Sync _tools/.venv when dependency files changed (or forced / missing)
+# Step 3: Verify _tools/.venv against uv.lock and sync when outdated (or forced / missing)
 log_step "Step 3/6: Checking Python environment (_tools/.venv)"
-DEPS_CHANGED=0
-if [[ -n "${CHANGED_FILES}" ]]; then
-    while IFS= read -r file; do
-        if [[ "${file}" == "_tools/pyproject.toml" || "${file}" == "_tools/uv.lock" ]]; then
-            DEPS_CHANGED=1
-            break
-        fi
-    done <<< "${CHANGED_FILES}"
-fi
-
 VENV_MISSING=0
 if [[ ! -d "${VENV_DIR}" ]]; then
     VENV_MISSING=1
@@ -239,50 +226,43 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ "${FORCE_SYNC}" -eq 1 || "${VENV_MISSING}" -eq 1 ]]; then
         echo "[dry-run] Would run in ${TOOLS_DIR}: uv sync --locked"
     else
-        echo "[dry-run] Would run 'uv sync --locked' in ${TOOLS_DIR} only if _tools/pyproject.toml or _tools/uv.lock changed."
+        echo "[dry-run] Would check _tools/.venv with 'uv sync --locked --check' and run 'uv sync --locked' if outdated."
     fi
-elif [[ "${FORCE_SYNC}" -eq 1 || "${VENV_MISSING}" -eq 1 || "${DEPS_CHANGED}" -eq 1 ]]; then
-    (
-        cd "${TOOLS_DIR}"
-        uv sync --locked
-    )
 else
-    echo "No dependency changes (_tools/pyproject.toml and _tools/uv.lock unchanged); skipping uv sync."
+    NEEDS_SYNC=0
+    if [[ "${FORCE_SYNC}" -eq 1 || "${VENV_MISSING}" -eq 1 ]]; then
+        NEEDS_SYNC=1
+    elif ! uv sync --locked --check --directory "${TOOLS_DIR}" >/dev/null 2>&1; then
+        NEEDS_SYNC=1
+    fi
+
+    if [[ "${NEEDS_SYNC}" -eq 1 ]]; then
+        if ! (cd "${TOOLS_DIR}" && uv sync --locked); then
+            echo "Error: uv sync --locked failed. Re-run ./scripts/update.sh (or pass --force-sync) to retry." >&2
+            exit 1
+        fi
+    else
+        echo "Python environment (_tools/.venv) already matches uv.lock; skipping uv sync."
+    fi
 fi
 
-# Step 4: Refresh agent connectors and hooks when connector/schema files changed
-log_step "Step 4/6: Checking agent connectors and hooks"
-CONNECTOR_CHANGED=0
-if [[ -n "${CHANGED_FILES}" ]]; then
-    while IFS= read -r file; do
-        case "${file}" in
-            _schema/*|_tools/src/brain_wiki/connectors.py|_tools/src/brain_wiki/hooks.py|_tools/src/brain_wiki/mcp_server.py)
-                CONNECTOR_CHANGED=1
-                break
-                ;;
-        esac
-    done <<< "${CHANGED_FILES}"
-fi
-
+# Step 4: Idempotently refresh agent connectors and hooks
+log_step "Step 4/6: Refreshing agent connectors and hooks"
 if [[ "${SKIP_CONNECT}" -eq 1 ]]; then
     echo "Skipping agent connector refresh (--skip-connect specified)."
 elif [[ "${DRY_RUN}" -eq 1 ]]; then
-    if [[ "${FORCE_CONNECT}" -eq 1 ]]; then
-        echo "[dry-run] Would run: uv run --no-sync --directory \"${TOOLS_DIR}\" brain connect --auto"
-        echo "[dry-run] Would run: uv run --no-sync --directory \"${TOOLS_DIR}\" brain connect hermes"
-    else
-        echo "[dry-run] Would refresh agent connectors only if _schema/ or connector/hook files changed."
-    fi
-elif [[ "${FORCE_CONNECT}" -eq 1 || "${CONNECTOR_CHANGED}" -eq 1 ]]; then
+    echo "[dry-run] Would run: uv run --no-sync --directory \"${TOOLS_DIR}\" brain connect --auto"
+    echo "[dry-run] Would run: uv run --no-sync --directory \"${TOOLS_DIR}\" brain connect hermes"
+else
     if ! uv run --no-sync --directory "${TOOLS_DIR}" brain connect --auto; then
-        warn "brain connect --auto returned a non-zero status."
+        echo "Error: brain connect --auto failed. Fix the reported error and re-run ./scripts/update.sh." >&2
+        exit 1
     fi
     echo "[hermes]"
     if ! uv run --no-sync --directory "${TOOLS_DIR}" brain connect hermes; then
-        warn "brain connect hermes returned a non-zero status."
+        echo "Error: brain connect hermes failed. Fix the reported error and re-run ./scripts/update.sh." >&2
+        exit 1
     fi
-else
-    echo "No connector or schema changes detected; skipping brain connect (use --force-connect to refresh anyway)."
 fi
 
 # Step 5: Run environment self-check (brain doctor)

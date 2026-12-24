@@ -4,24 +4,23 @@
 
 .DESCRIPTION
     Pulls updates from Git without overwriting .env or personal vault notes,
-    only runs `uv sync --locked` when dependency files change (stopping stale
+    checks `_tools\.venv` directly against `uv.lock` (`uv sync --locked --check`)
+    so missed or previously failed syncs are always repaired (stopping stale
     vault-scoped brain-mcp processes first to avoid Windows file locks),
-    refreshes agent connectors/hooks when connector or schema files change,
-    and verifies the installation with `brain doctor`.
+    refreshes agent connectors/hooks idempotently, and verifies the installation
+    with `brain doctor`.
 
 .PARAMETER Ref
-    Optional Git branch or release tag to update to (for example: v0.2.0).
+    Optional Git branch or release tag to update to (for example: v0.2.0 or main).
+    Checking out a tag enters detached HEAD; pass `-Ref main` later to return to main.
     When omitted, fast-forwards the current branch with `git pull --ff-only`.
 
 .PARAMETER ForceSync
-    Run `uv sync --locked` even if _tools/pyproject.toml and _tools/uv.lock did not change.
+    Run `uv sync --locked` even if `uv sync --locked --check` reports the environment
+    already matches `uv.lock`.
 
 .PARAMETER SkipConnect
     Skip refreshing agent MCP configs, skills, and hooks.
-
-.PARAMETER ForceConnect
-    Refresh agent connectors (`brain connect --auto` and `brain connect hermes`)
-    even if _schema/ and connector source files did not change.
 
 .PARAMETER SkipDoctor
     Skip running `brain doctor` at the end of the update.
@@ -43,7 +42,6 @@ param(
     [string]$Ref = "",
     [switch]$ForceSync,
     [switch]$SkipConnect,
-    [switch]$ForceConnect,
     [switch]$SkipDoctor,
     [switch]$DryRun
 )
@@ -68,6 +66,26 @@ function Write-Step {
 function Write-WarnNote {
     param([string]$Message)
     Write-Host "WARNING: $Message" -ForegroundColor Yellow
+}
+
+function Invoke-QuietCheck {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [PSCustomObject]@{
+        ExitCode = $exitCode
+        Output   = (@($output) -join "`n").Trim()
+    }
 }
 
 function Update-SessionPath {
@@ -111,6 +129,30 @@ function Update-SessionPath {
     $env:Path = ($merged -join ";")
 }
 
+function Get-HostProcessChain {
+    param(
+        [hashtable]$ProcById,
+        [uint32]$StartParentId
+    )
+
+    $chain = New-Object System.Collections.Generic.List[string]
+    $visited = @{}
+    $curr = $StartParentId
+    for ($depth = 0; $depth -lt 4; $depth++) {
+        if ((-not $curr) -or $visited.ContainsKey($curr) -or (-not $ProcById.ContainsKey($curr))) {
+            break
+        }
+        $visited[$curr] = $true
+        $p = $ProcById[$curr]
+        $chain.Add("$($p.Name) (PID $($p.ProcessId))")
+        if ($p.Name -notin @("uv.exe", "brain-mcp.exe", "python.exe")) {
+            break
+        }
+        $curr = $p.ParentProcessId
+    }
+    return ($chain -join " -> ")
+}
+
 function Stop-VaultMcpProcesses {
     param([string]$TargetVenvDir)
 
@@ -120,30 +162,44 @@ function Stop-VaultMcpProcesses {
     }
 
     try {
-        $procs = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
-            ($_.ProcessId -ne $PID) -and
-            ($_.Name -in @("brain-mcp.exe", "python.exe")) -and
-            ($_.CommandLine) -and
-            ($_.CommandLine.IndexOf($venvNorm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
-            (
-                ($_.Name -ieq "brain-mcp.exe") -or
-                ($_.CommandLine.IndexOf("brain-mcp", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($_.CommandLine.IndexOf("brain_wiki.mcp_server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-            )
-        }
+        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     } catch {
         Write-WarnNote "Could not inspect running processes before uv sync: $($_.Exception.Message)"
         return
     }
 
-    $stoppedAny = $false
-    foreach ($proc in @($procs)) {
-        if (-not $proc) { continue }
-        Write-Host "Stopping running MCP process (PID $($proc.ProcessId), $($proc.Name)) so uv sync can update _tools\.venv..."
-        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-        $stoppedAny = $true
+    $procById = @{}
+    foreach ($p in $allProcs) {
+        $procById[$p.ProcessId] = $p
     }
-    if ($stoppedAny) {
+
+    $targets = @($allProcs | Where-Object {
+        ($_.ProcessId -ne $PID) -and
+        ($_.Name -in @("brain-mcp.exe", "python.exe")) -and
+        ($_.CommandLine) -and
+        ($_.CommandLine.IndexOf($venvNorm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
+        (
+            ($_.Name -ieq "brain-mcp.exe") -or
+            ($_.CommandLine.IndexOf("brain-mcp", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            ($_.CommandLine.IndexOf("brain_wiki.mcp_server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+    })
+
+    $affectedHosts = New-Object System.Collections.Generic.List[string]
+    foreach ($proc in $targets) {
+        if (-not $proc) { continue }
+        $chain = Get-HostProcessChain -ProcById $procById -StartParentId $proc.ParentProcessId
+        $hostLabel = if ($chain) { " [host: $chain]" } else { "" }
+        Write-Host "Stopping running MCP process (PID $($proc.ProcessId), $($proc.Name))$hostLabel so uv sync can update _tools\.venv..."
+        if ($chain -and (-not $affectedHosts.Contains($chain))) {
+            $affectedHosts.Add($chain)
+        }
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($targets.Count -gt 0) {
+        if ($affectedHosts.Count -gt 0) {
+            Write-WarnNote "Affected agent host(s) whose MCP connection was stopped: $($affectedHosts -join '; '). Reload or restart them after the update."
+        }
         Start-Sleep -Milliseconds 500
     }
 }
@@ -156,10 +212,11 @@ if ($DryRun) {
 
 # Step 1: Verify git, uv, and clean tracked working tree
 Write-Step "Step 1/6: Checking prerequisites and repository state"
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+if (-not $gitCmd) {
     throw "git is not installed or not on PATH."
 }
-Write-Host "git found: $((Get-Command git).Source)"
+Write-Host "git found: $($gitCmd.Source)"
 
 Update-SessionPath
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
@@ -168,8 +225,8 @@ if (-not $uvCmd) {
 }
 Write-Host "uv found: $($uvCmd.Source)"
 
-$insideWorkTree = (& git -C $VaultRoot rev-parse --is-inside-work-tree 2>$null)
-if (($LASTEXITCODE -ne 0) -or ("$insideWorkTree".Trim() -ne "true")) {
+$repoCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--is-inside-work-tree")
+if (($repoCheck.ExitCode -ne 0) -or ($repoCheck.Output -ne "true")) {
     throw "Not a Git repository: $VaultRoot"
 }
 
@@ -205,13 +262,13 @@ if ($LASTEXITCODE -ne 0 -or (-not $OldHead)) {
 }
 
 $CurrentBranch = ""
-$branchOut = & git -C $VaultRoot symbolic-ref --short -q HEAD
-if (($LASTEXITCODE -eq 0) -and $branchOut) {
-    $CurrentBranch = "$branchOut".Trim()
+$branchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "symbolic-ref", "--short", "-q", "HEAD")
+if (($branchCheck.ExitCode -eq 0) -and $branchCheck.Output) {
+    $CurrentBranch = $branchCheck.Output
 }
 
 if ((-not $Ref) -and (-not $CurrentBranch)) {
-    throw "Repository is in detached HEAD state. Checkout a branch (e.g. 'git checkout main') or pass -Ref <branch-or-tag>."
+    throw "Repository is in detached HEAD state. Run '.\scripts\update.ps1 -Ref main' (or 'git switch main') to return to a branch, or pass -Ref <branch-or-tag>."
 }
 
 Write-Host "Current HEAD: $($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))$(if ($CurrentBranch) { " ($CurrentBranch)" } else { " (detached)" })"
@@ -224,7 +281,7 @@ $ChangedFiles = @()
 if ($DryRun) {
     Write-Host "[dry-run] Would run: git -C `"$VaultRoot`" fetch --tags origin"
     if ($Ref) {
-        Write-Host "[dry-run] Would checkout/update ref: $Ref"
+        Write-Host "[dry-run] Would switch/update to ref: $Ref"
     } else {
         Write-Host "[dry-run] Would run: git -C `"$VaultRoot`" pull --ff-only"
     }
@@ -235,35 +292,34 @@ if ($DryRun) {
     }
 
     if ($Ref) {
-        & git -C $VaultRoot show-ref --verify --quiet "refs/remotes/origin/$Ref"
-        $isRemoteBranch = ($LASTEXITCODE -eq 0)
-        if ($isRemoteBranch) {
-            & git -C $VaultRoot show-ref --verify --quiet "refs/heads/$Ref"
-            $hasLocalBranch = ($LASTEXITCODE -eq 0)
-            if ($hasLocalBranch) {
-                & git -C $VaultRoot checkout $Ref
+        $remoteBranchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "show-ref", "--verify", "--quiet", "refs/remotes/origin/$Ref")
+        if ($remoteBranchCheck.ExitCode -eq 0) {
+            $localBranchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "show-ref", "--verify", "--quiet", "refs/heads/$Ref")
+            if ($localBranchCheck.ExitCode -eq 0) {
+                & git -C $VaultRoot switch $Ref
                 if ($LASTEXITCODE -ne 0) {
-                    throw "git checkout $Ref failed (exit code $LASTEXITCODE)."
+                    throw "git switch $Ref failed (exit code $LASTEXITCODE)."
                 }
                 & git -C $VaultRoot merge --ff-only "origin/$Ref"
                 if ($LASTEXITCODE -ne 0) {
                     throw "git merge --ff-only origin/$Ref failed (exit code $LASTEXITCODE)."
                 }
             } else {
-                & git -C $VaultRoot checkout -b $Ref --track "origin/$Ref"
+                & git -C $VaultRoot switch -c $Ref --track "origin/$Ref"
                 if ($LASTEXITCODE -ne 0) {
-                    throw "git checkout -b $Ref --track origin/$Ref failed (exit code $LASTEXITCODE)."
+                    throw "git switch -c $Ref --track origin/$Ref failed (exit code $LASTEXITCODE)."
                 }
             }
         } else {
-            & git -C $VaultRoot rev-parse --verify --quiet "$Ref^{commit}" > $null
-            if ($LASTEXITCODE -ne 0) {
+            $commitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "--quiet", "$Ref^{commit}")
+            if ($commitCheck.ExitCode -ne 0) {
                 throw "Git ref not found: '$Ref'."
             }
-            & git -C $VaultRoot checkout $Ref
+            & git -C $VaultRoot switch --detach $Ref
             if ($LASTEXITCODE -ne 0) {
-                throw "git checkout $Ref failed (exit code $LASTEXITCODE)."
+                throw "git switch --detach $Ref failed (exit code $LASTEXITCODE)."
             }
+            Write-Host "Checked out detached ref '$Ref'. Run '.\scripts\update.ps1 -Ref main' later to return to main." -ForegroundColor Yellow
         }
     } else {
         & git -C $VaultRoot pull --ff-only
@@ -288,70 +344,58 @@ if ($DryRun) {
     }
 }
 
-# Step 3: Sync _tools/.venv when dependency files changed (or forced / missing)
+# Step 3: Verify _tools/.venv against uv.lock and sync when outdated (or forced / missing)
 Write-Step "Step 3/6: Checking Python environment (_tools/.venv)"
-$depsChanged = ($ChangedFiles -contains "_tools/pyproject.toml") -or ($ChangedFiles -contains "_tools/uv.lock")
 $venvMissing = -not (Test-Path -LiteralPath $VenvDir)
-$needsSync = $ForceSync -or $venvMissing -or $depsChanged
 
 if ($DryRun) {
     if ($ForceSync -or $venvMissing) {
         Write-Host "[dry-run] Would stop stale vault brain-mcp processes (if any) and run in ${ToolsDir}: uv sync --locked"
     } else {
-        Write-Host "[dry-run] Would run 'uv sync --locked' in ${ToolsDir} only if _tools/pyproject.toml or _tools/uv.lock changed."
-    }
-} elseif ($needsSync) {
-    Stop-VaultMcpProcesses -TargetVenvDir $VenvDir
-    Push-Location $ToolsDir
-    try {
-        & uv sync --locked
-        if ($LASTEXITCODE -ne 0) {
-            throw "uv sync --locked failed (exit code $LASTEXITCODE)."
-        }
-    } finally {
-        Pop-Location
+        Write-Host "[dry-run] Would check _tools/.venv with 'uv sync --locked --check' and run 'uv sync --locked' if outdated."
     }
 } else {
-    Write-Host "No dependency changes (_tools/pyproject.toml and _tools/uv.lock unchanged); skipping uv sync."
-}
+    $needsSync = $ForceSync -or $venvMissing
+    if (-not $needsSync) {
+        $syncCheck = Invoke-QuietCheck -FilePath $uvCmd.Source -Arguments @("sync", "--locked", "--check", "--directory", $ToolsDir)
+        if ($syncCheck.ExitCode -ne 0) {
+            $needsSync = $true
+        }
+    }
 
-# Step 4: Refresh agent connectors and hooks when connector/schema files changed
-Write-Step "Step 4/6: Checking agent connectors and hooks"
-$connectorChanged = $false
-foreach ($file in $ChangedFiles) {
-    if (
-        $file.StartsWith("_schema/") -or
-        ($file -eq "_tools/src/brain_wiki/connectors.py") -or
-        ($file -eq "_tools/src/brain_wiki/hooks.py") -or
-        ($file -eq "_tools/src/brain_wiki/mcp_server.py")
-    ) {
-        $connectorChanged = $true
-        break
+    if ($needsSync) {
+        Stop-VaultMcpProcesses -TargetVenvDir $VenvDir
+        Push-Location $ToolsDir
+        try {
+            & uv sync --locked
+            if ($LASTEXITCODE -ne 0) {
+                throw "uv sync --locked failed (exit code $LASTEXITCODE). Re-run .\scripts\update.ps1 (or pass -ForceSync) to retry."
+            }
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Write-Host "Python environment (_tools/.venv) already matches uv.lock; skipping uv sync."
     }
 }
-$needsConnect = (-not $SkipConnect) -and ($ForceConnect -or $connectorChanged)
 
+# Step 4: Idempotently refresh agent connectors and hooks
+Write-Step "Step 4/6: Refreshing agent connectors and hooks"
 if ($SkipConnect) {
     Write-Host "Skipping agent connector refresh (-SkipConnect specified)."
 } elseif ($DryRun) {
-    if ($ForceConnect) {
-        Write-Host "[dry-run] Would run: uv run --no-sync --directory `"$ToolsDir`" brain connect --auto"
-        Write-Host "[dry-run] Would run: uv run --no-sync --directory `"$ToolsDir`" brain connect hermes"
-    } else {
-        Write-Host "[dry-run] Would refresh agent connectors only if _schema/ or connector/hook files changed."
-    }
-} elseif ($needsConnect) {
+    Write-Host "[dry-run] Would run: uv run --no-sync --directory `"$ToolsDir`" brain connect --auto"
+    Write-Host "[dry-run] Would run: uv run --no-sync --directory `"$ToolsDir`" brain connect hermes"
+} else {
     & uv run --no-sync --directory $ToolsDir brain connect --auto
     if ($LASTEXITCODE -ne 0) {
-        Write-WarnNote "brain connect --auto exited with code $LASTEXITCODE."
+        throw "brain connect --auto failed (exit code $LASTEXITCODE). Fix the reported error and re-run .\scripts\update.ps1."
     }
     Write-Host "[hermes]"
     & uv run --no-sync --directory $ToolsDir brain connect hermes
     if ($LASTEXITCODE -ne 0) {
-        Write-WarnNote "brain connect hermes exited with code $LASTEXITCODE."
+        throw "brain connect hermes failed (exit code $LASTEXITCODE). Fix the reported error and re-run .\scripts\update.ps1."
     }
-} else {
-    Write-Host "No connector or schema changes detected; skipping brain connect (use -ForceConnect to refresh anyway)."
 }
 
 # Step 5: Run environment self-check (brain doctor)
@@ -369,9 +413,9 @@ if ($SkipDoctor) {
 # Step 6: Summary
 Write-Step "Step 6/6: Update summary"
 if (-not $DryRun) {
-    $verOut = & uv run --no-sync --directory $ToolsDir brain --version
-    if (($LASTEXITCODE -eq 0) -and $verOut) {
-        Write-Host "Installed version: $("$verOut".Trim())"
+    $verCheck = Invoke-QuietCheck -FilePath $uvCmd.Source -Arguments @("run", "--no-sync", "--directory", $ToolsDir, "brain", "--version")
+    if (($verCheck.ExitCode -eq 0) -and $verCheck.Output) {
+        Write-Host "Installed version: $($verCheck.Output)"
     }
 }
 Write-Host "Next step: Restart or reload any open AI agents (Claude Code, Antigravity, Kilo Code) so they pick up the latest MCP server code." -ForegroundColor Green

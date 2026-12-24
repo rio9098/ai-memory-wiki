@@ -50,7 +50,7 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _create_mock_update_env(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+def _create_mock_update_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
     """Build a bare origin repo, a cloned vault with update scripts, and a fake uv shim."""
     origin = tmp_path / "origin.git"
     _git(tmp_path, "init", "--bare", str(origin))
@@ -83,33 +83,53 @@ def _create_mock_update_env(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     _git(tmp_path, "clone", str(origin), str(clone))
     (clone / "_tools" / ".venv").mkdir(parents=True)
 
-    # Create a fake uv shim that records invocations to uv_log.txt.
+    # Create a fake uv shim backed by Python so argument parsing and exit codes
+    # behave identically across Windows cmd/PowerShell, Git Bash, macOS, and Linux.
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir(parents=True)
     log_file = tmp_path / "uv_log.txt"
+    outdated_flag = tmp_path / "uv_outdated.flag"
+    fake_uv_py = bin_dir / "fake_uv.py"
+    fake_uv_py.write_text(
+        "import pathlib, sys\n"
+        f"log_file = pathlib.Path({str(log_file)!r})\n"
+        f"outdated_flag = pathlib.Path({str(outdated_flag)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with log_file.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(args) + '\\n')\n"
+        "if 'sync' in args and '--check' in args:\n"
+        "    raise SystemExit(1 if outdated_flag.exists() else 0)\n"
+        "if 'sync' in args and '--locked' in args:\n"
+        "    outdated_flag.unlink(missing_ok=True)\n"
+        "    raise SystemExit(0)\n"
+        "if '--version' in args:\n"
+        "    print('brain-wiki 0.1.0')\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+        newline="\n",
+    )
 
     if sys.platform == "win32":
-        # PowerShell / cmd shim
         (bin_dir / "uv.cmd").write_text(
-            f'@echo off\r\necho %*>>"{log_file}"\r\n'
-            'echo %* | findstr /C:"--version" >nul && echo brain-wiki 0.1.0\r\n'
-            'exit /b 0\r\n',
+            "@echo off\r\n"
+            f'"{sys.executable}" "{fake_uv_py}" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n",
             encoding="ascii",
         )
-    # POSIX / Git Bash shim
+
     uv_sh = bin_dir / "uv"
+    py_posix = Path(sys.executable).as_posix()
+    fake_uv_posix = fake_uv_py.as_posix()
     uv_sh.write_text(
         "#!/usr/bin/env bash\n"
-        f'printf "%s\\n" "$*" >> "{log_file.as_posix()}"\n'
-        'if [[ "$*" == *"--version"* ]]; then echo "brain-wiki 0.1.0"; fi\n'
-        "exit 0\n",
+        f'exec "{py_posix}" "{fake_uv_posix}" "$@"\n',
         encoding="utf-8",
         newline="\n",
     )
     if os.name != "nt":
         os.chmod(uv_sh, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
 
-    return origin, seed, clone, log_file
+    return origin, seed, clone, log_file, outdated_flag
 
 
 def test_update_scripts_encoding_flags_and_docs() -> None:
@@ -120,11 +140,12 @@ def test_update_scripts_encoding_flags_and_docs() -> None:
         "$Ref",
         "$ForceSync",
         "$SkipConnect",
-        "$ForceConnect",
         "$SkipDoctor",
         "$DryRun",
         "git pull --ff-only",
+        "switch --detach",
         "uv sync --locked",
+        "--check",
         "--no-sync",
         "Stop-VaultMcpProcesses",
         "PSScriptRoot",
@@ -139,11 +160,12 @@ def test_update_scripts_encoding_flags_and_docs() -> None:
         "--ref",
         "--force-sync",
         "--skip-connect",
-        "--force-connect",
         "--skip-doctor",
         "--dry-run",
         "git pull --ff-only",
+        "switch --detach",
         "uv sync --locked",
+        "--check",
         "--no-sync",
         "|| DOCTOR_EXIT=$?",
     ):
@@ -157,10 +179,12 @@ def test_update_scripts_encoding_flags_and_docs() -> None:
             f"Hardcoded user path found in {script.name}"
         )
 
-    assert "update.ps1" in README_MD.read_text(encoding="utf-8")
-    assert "update.sh" in README_MD.read_text(encoding="utf-8")
-    assert "update.ps1" in SETUP_MD.read_text(encoding="utf-8")
-    assert "update.sh" in SETUP_MD.read_text(encoding="utf-8")
+    readme_text = README_MD.read_text(encoding="utf-8")
+    setup_text = SETUP_MD.read_text(encoding="utf-8")
+    assert "update.ps1" in readme_text and "update.sh" in readme_text
+    assert "detached HEAD" in readme_text
+    assert "update.ps1" in setup_text and "update.sh" in setup_text
+    assert "switch --detach" in setup_text
 
 
 def test_update_ps1_parses_cleanly_under_powershell() -> None:
@@ -203,12 +227,12 @@ def test_update_sh_parses_cleanly_under_bash() -> None:
     assert proc.returncode == 0, f"update.sh failed bash -n:\n{proc.stdout}\n{proc.stderr}"
 
 
-def test_update_sh_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Path) -> None:
+def test_update_sh_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -> None:
     bash_exe = _bash_exe()
     if not bash_exe:
         pytest.skip("bash not available")
 
-    _origin, seed, clone, log_file = _create_mock_update_env(tmp_path)
+    _origin, seed, clone, log_file, outdated_flag = _create_mock_update_env(tmp_path)
     bin_dir = tmp_path / "fake-bin"
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir.as_posix()}:{env.get('PATH', '')}" if sys.platform != "win32" else f"{bin_dir};{env.get('PATH', '')}"
@@ -240,7 +264,7 @@ def test_update_sh_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Path
     assert _git(clone, "rev-parse", "HEAD") == head_before
     assert not log_file.exists()
 
-    # 3. Untracked .env / personal note must NOT block update; dirty tracked file MUST block.
+    # 3. Untracked .env must NOT block update; dirty tracked file MUST block.
     (clone / ".env").write_text("BRAIN_HTTP_TOKEN=secret\n", encoding="utf-8")
     (clone / "README.md").write_text("# dirty local edit\n", encoding="utf-8")
     blocked = run_sh()
@@ -249,46 +273,65 @@ def test_update_sh_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Path
     assert (clone / "README.md").read_text(encoding="utf-8") == "# dirty local edit\n"
     _git(clone, "checkout", "--", "README.md")
 
-    # 4. Real update with docs-only diff: advances HEAD, skips uv sync & brain connect, runs brain doctor.
+    # 4. Already-synced venv: advances HEAD, runs `--check` (passes -> skips `sync --locked`),
+    #    and runs idempotent connect + doctor.
     ok1 = run_sh()
     assert ok1.returncode == 0, f"{ok1.stdout}\n{ok1.stderr}"
     assert (clone / "README.md").read_text(encoding="utf-8") == "# v2\n"
     assert (clone / ".env").read_text(encoding="utf-8") == "BRAIN_HTTP_TOKEN=secret\n"
     calls1 = log_file.read_text(encoding="utf-8").splitlines()
-    assert not any("sync --locked" in c for c in calls1)
-    assert not any("brain connect" in c for c in calls1)
+    assert any("sync --locked --check" in c for c in calls1)
+    assert not any(c.strip() == "sync --locked" for c in calls1)
+    assert any("brain connect --auto" in c for c in calls1)
+    assert any("brain connect hermes" in c for c in calls1)
     assert any("brain doctor" in c for c in calls1)
 
-    # 5. Push pyproject.toml + connectors.py change and tag v0.2.0; update to tag triggers sync + connect.
+    # 5. Stale venv even when Git is already up to date (manual `git pull` / failed prior sync):
+    #    `--check` fails -> updater MUST run `uv sync --locked` automatically.
+    log_file.unlink()
+    outdated_flag.write_text("stale\n", encoding="utf-8")
+    ok_stale = run_sh("--skip-connect")
+    assert ok_stale.returncode == 0, f"{ok_stale.stdout}\n{ok_stale.stderr}"
+    calls_stale = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("sync --locked --check" in c for c in calls_stale)
+    assert any(c.strip() == "sync --locked" for c in calls_stale)
+    assert not any("brain connect" in c for c in calls_stale)
+    assert not outdated_flag.exists()
+
+    # 6. Tag checkout enters detached HEAD cleanly via `git switch --detach`;
+    #    plain run then errors with guidance; `--ref main` returns to main.
     log_file.unlink()
     (seed / "_tools" / "pyproject.toml").write_text('[project]\nname = "brain-wiki"\nversion = "0.2.0"\n', encoding="utf-8")
-    (seed / "_tools" / "src" / "brain_wiki" / "connectors.py").write_text("# v2\n", encoding="utf-8")
     _git(seed, "add", ".")
     _git(seed, "commit", "-m", "feat: v0.2.0")
     _git(seed, "tag", "-a", "v0.2.0", "-m", "Release v0.2.0")
     _git(seed, "push", "origin", "main", "--tags")
 
-    ok2 = run_sh("--ref", "v0.2.0")
-    assert ok2.returncode == 0, f"{ok2.stdout}\n{ok2.stderr}"
+    ok_tag = run_sh("--ref", "v0.2.0")
+    assert ok_tag.returncode == 0, f"{ok_tag.stdout}\n{ok_tag.stderr}"
     assert _git(clone, "rev-parse", "HEAD") == _git(seed, "rev-parse", "v0.2.0^{commit}")
-    calls2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert any("sync --locked" in c for c in calls2)
-    assert any("brain connect --auto" in c for c in calls2)
-    assert any("brain connect hermes" in c for c in calls2)
-    assert any("brain doctor" in c for c in calls2)
+    assert "detached" in ok_tag.stdout.lower()
+
+    detached_plain = run_sh()
+    assert detached_plain.returncode != 0
+    assert "detached HEAD" in detached_plain.stderr
+
+    back_main = run_sh("--ref", "main")
+    assert back_main.returncode == 0, f"{back_main.stdout}\n{back_main.stderr}"
+    assert _git(clone, "symbolic-ref", "--short", "HEAD") == "main"
 
 
-def test_update_ps1_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Path) -> None:
+def test_update_ps1_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -> None:
     ps_exe = _ps_exe()
     if not ps_exe:
         pytest.skip("PowerShell execution test runs on Windows")
 
-    _origin, seed, clone, log_file = _create_mock_update_env(tmp_path)
+    _origin, seed, clone, log_file, outdated_flag = _create_mock_update_env(tmp_path)
     bin_dir = tmp_path / "fake-bin"
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir};{env.get('PATH', '')}"
 
-    def run_ps(*args: str) -> subprocess.CompletedProcess[str]:
+    def run_ps(script_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 ps_exe,
@@ -297,7 +340,7 @@ def test_update_ps1_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Pat
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
-                str(clone / "scripts" / "update.ps1"),
+                str(script_path),
                 *args,
             ],
             env=env,
@@ -307,8 +350,19 @@ def test_update_ps1_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Pat
             check=False,
         )
 
+    clone_ps1 = clone / "scripts" / "update.ps1"
+
+    # 0. Running outside a Git repo shows friendly error (not PS 5.1 NativeCommandError).
+    non_repo = tmp_path / "not-a-repo"
+    (non_repo / "scripts").mkdir(parents=True)
+    non_repo_ps1 = non_repo / "scripts" / "update.ps1"
+    non_repo_ps1.write_bytes(UPDATE_PS1.read_bytes())
+    no_git = run_ps(non_repo_ps1)
+    assert no_git.returncode != 0
+    assert "Not a Git repository" in (no_git.stdout + no_git.stderr)
+
     # 1. Option-injection ref is rejected.
-    bad = run_ps("-Ref", "-bad")
+    bad = run_ps(clone_ps1, "-Ref", "-bad")
     assert bad.returncode != 0
     assert "must not start with '-'" in (bad.stdout + bad.stderr)
 
@@ -319,7 +373,7 @@ def test_update_ps1_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Pat
     _git(seed, "push", "origin", "main")
 
     head_before = _git(clone, "rev-parse", "HEAD")
-    dry = run_ps("-DryRun")
+    dry = run_ps(clone_ps1, "-DryRun")
     assert dry.returncode == 0, f"{dry.stdout}\n{dry.stderr}"
     assert _git(clone, "rev-parse", "HEAD") == head_before
     assert not log_file.exists()
@@ -327,35 +381,52 @@ def test_update_ps1_end_to_end_safety_diff_gating_and_tag_checkout(tmp_path: Pat
     # 3. Dirty tracked file blocks; untracked .env allowed.
     (clone / ".env").write_text("BRAIN_HTTP_TOKEN=secret\n", encoding="utf-8")
     (clone / "README.md").write_text("# dirty\n", encoding="utf-8")
-    blocked = run_ps()
+    blocked = run_ps(clone_ps1)
     assert blocked.returncode != 0
     assert "Uncommitted changes" in (blocked.stdout + blocked.stderr)
     _git(clone, "checkout", "--", "README.md")
 
-    # 4. Docs-only update skips uv sync and brain connect, preserves .env.
-    ok1 = run_ps()
+    # 4. Already-synced venv skips `sync --locked`, runs idempotent connect + doctor.
+    ok1 = run_ps(clone_ps1)
     assert ok1.returncode == 0, f"{ok1.stdout}\n{ok1.stderr}"
     assert (clone / "README.md").read_text(encoding="utf-8") == "# v2\n"
     assert (clone / ".env").read_text(encoding="utf-8") == "BRAIN_HTTP_TOKEN=secret\n"
     calls1 = log_file.read_text(encoding="utf-8").splitlines()
-    assert not any("sync --locked" in c for c in calls1)
-    assert not any("brain connect" in c for c in calls1)
+    assert any("sync --locked --check" in c for c in calls1)
+    assert not any(c.strip() == "sync --locked" for c in calls1)
+    assert any("brain connect --auto" in c for c in calls1)
+    assert any("brain connect hermes" in c for c in calls1)
     assert any("brain doctor" in c for c in calls1)
 
-    # 5. Dependency + connector change tagged v0.2.0 triggers sync + connect.
+    # 5. Stale venv even when HEAD is unchanged (e.g. manual `git pull` / failed prior sync):
+    #    `--check` fails -> updater runs `uv sync --locked` automatically.
+    log_file.unlink()
+    outdated_flag.write_text("stale\n", encoding="utf-8")
+    ok_stale = run_ps(clone_ps1, "-SkipConnect")
+    assert ok_stale.returncode == 0, f"{ok_stale.stdout}\n{ok_stale.stderr}"
+    calls_stale = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("sync --locked --check" in c for c in calls_stale)
+    assert any(c.strip() == "sync --locked" for c in calls_stale)
+    assert not any("brain connect" in c for c in calls_stale)
+    assert not outdated_flag.exists()
+
+    # 6. Tag checkout uses `git switch --detach`; plain run errors; `-Ref main` returns to main.
     log_file.unlink()
     (seed / "_tools" / "pyproject.toml").write_text('[project]\nname = "brain-wiki"\nversion = "0.2.0"\n', encoding="utf-8")
-    (seed / "_tools" / "src" / "brain_wiki" / "connectors.py").write_text("# v2\n", encoding="utf-8")
     _git(seed, "add", ".")
     _git(seed, "commit", "-m", "feat: v0.2.0")
     _git(seed, "tag", "-a", "v0.2.0", "-m", "Release v0.2.0")
     _git(seed, "push", "origin", "main", "--tags")
 
-    ok2 = run_ps("-Ref", "v0.2.0")
-    assert ok2.returncode == 0, f"{ok2.stdout}\n{ok2.stderr}"
+    ok_tag = run_ps(clone_ps1, "-Ref", "v0.2.0")
+    assert ok_tag.returncode == 0, f"{ok_tag.stdout}\n{ok_tag.stderr}"
     assert _git(clone, "rev-parse", "HEAD") == _git(seed, "rev-parse", "v0.2.0^{commit}")
-    calls2 = log_file.read_text(encoding="utf-8").splitlines()
-    assert any("sync --locked" in c for c in calls2)
-    assert any("brain connect --auto" in c for c in calls2)
-    assert any("brain connect hermes" in c for c in calls2)
-    assert any("brain doctor" in c for c in calls2)
+    assert "detached" in ok_tag.stdout.lower()
+
+    detached_plain = run_ps(clone_ps1)
+    assert detached_plain.returncode != 0
+    assert "detached HEAD" in (detached_plain.stdout + detached_plain.stderr)
+
+    back_main = run_ps(clone_ps1, "-Ref", "main")
+    assert back_main.returncode == 0, f"{back_main.stdout}\n{back_main.stderr}"
+    assert _git(clone, "symbolic-ref", "--short", "HEAD") == "main"

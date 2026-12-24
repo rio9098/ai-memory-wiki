@@ -382,9 +382,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -Ref v0.2.0
 
 What the updater does automatically:
 1. Refuses to overwrite uncommitted tracked changes (untracked personal notes and `.env` are untouched; if Obsidian locally edited `.obsidian/app.json` or `.obsidian/graph.json`, it prints the exact command to clear or stash them).
-2. Fetches tags and fast-forwards the current branch (`git pull --ff-only`), or checks out the requested `--ref` / `-Ref` branch or release tag.
-3. Runs `uv sync --locked` **only** when `_tools/pyproject.toml` or `_tools/uv.lock` changed (and on Windows stops any stale vault-scoped `brain-mcp` process first so `uv sync` does not hit `os error 32`).
-4. Runs `brain connect --auto` and `brain connect hermes` **only** when `_schema/` or connector/hook/MCP files changed (all generated MCP/hook commands pass `--no-sync` and launch `python -m brain_wiki.mcp_server` so running agents do not race on `.venv` locks).
+2. Fetches tags and fast-forwards the current branch (`git pull --ff-only`), or switches to the requested `--ref` / `-Ref` branch or release tag (`git switch --detach` for tags — pass `--ref main` / `-Ref main` later to return to `main` before running a plain update).
+3. Verifies `_tools/.venv` directly against `_tools/uv.lock` (`uv sync --locked --check`) and runs `uv sync --locked` whenever the environment is missing or outdated — even after a manual `git pull` or previously failed sync (on Windows, it stops running vault-scoped `brain-mcp` processes first and prints which agent host(s) were affected).
+4. Idempotently refreshes `brain connect --auto` and `brain connect hermes` unless `--skip-connect` / `-SkipConnect` is passed (all generated MCP/hook commands pass `--no-sync` and launch `python -m brain_wiki.mcp_server` so running agents do not race on `.venv` locks).
 5. Runs `brain doctor` and reminds you to restart/reload open AI agents.
 
 ### Verifying Everything Is Running (Wiki, MCP, LLM & Agents)

@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
 ./scripts/update.sh
 ```
 
-Both scripts support `--dry-run` / `-DryRun`, `--ref <tag|branch>` / `-Ref <tag|branch>`, `--force-sync` / `-ForceSync`, `--skip-connect` / `-SkipConnect`, `--force-connect` / `-ForceConnect`, and `--skip-doctor` / `-SkipDoctor`.
+Both scripts support `--dry-run` / `-DryRun`, `--ref <tag|branch>` / `-Ref <tag|branch>`, `--force-sync` / `-ForceSync`, `--skip-connect` / `-SkipConnect`, and `--skip-doctor` / `-SkipDoctor`. Checking out a release tag via `--ref` / `-Ref` enters detached HEAD; pass `--ref main` / `-Ref main` later to return to `main`.
 
 ## Vault Layout
 
