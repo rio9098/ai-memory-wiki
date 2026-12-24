@@ -656,3 +656,108 @@ def test_rescue_raw_fallback_escapes_h2_headings_and_caps_slug_length(
         vault.get_note(note_id, section="Fake Heading")
     assert vault.get_note(note_id, section="Current State").body.strip() == "Replaced cleanly."
     assert vault.get_note(note_id, section="Next Concrete Step").body.strip() == "Continue work."
+
+
+def test_rescue_pipeline_deduplicates_by_session_id_and_updates_in_place(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_adapter = MagicMock()
+    fake_adapter.agent_name = "claude-code"
+    fake_adapter.find_latest.return_value = RawSessionExtract(
+        agent="claude-code",
+        session_id="sess-dedup-123",
+        project_hint="demo-app",
+        updated_at=datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc),
+        turns=["USER: Initial turn", "ASSISTANT: Working on step 1"],
+        source_path=tmp_path / "dedup.jsonl",
+    )
+
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "title": "First Rescue Title",
+                    "goal": "Goal v1",
+                    "current_state": "State v1",
+                    "decisions": ["Decision v1"],
+                    "next_step": "Next v1",
+                    "blockers": ["Blocker v1"],
+                }
+            ),
+            json.dumps(
+                {
+                    "title": "Updated Rescue Title",
+                    "goal": "Goal v2",
+                    "current_state": "State v2",
+                    "decisions": ["Decision v2"],
+                    "next_step": "Next v2",
+                    "blockers": ["Blocker v2"],
+                }
+            ),
+        ]
+    )
+
+    vault = VaultStore(tmp_vault)
+    indexer = Tier1Indexer(vault)
+    ollama = OllamaClient(host="http://127.0.0.1:11434", model="qwen3:8b")
+    monkeypatch.setattr(ollama, "generate", lambda *args, **kwargs: next(responses))
+
+    pipeline = RescuePipeline(vault=vault, indexer=indexer, ollama=ollama, adapters=[fake_adapter])
+
+    first = pipeline.rescue(agent="claude-code", project="demo-app")
+    assert first["status"] == "ok"
+    active_after_first = list((tmp_vault / "active").glob("*.md"))
+    assert len(active_after_first) == 1
+    first_note = vault.get_note(str(first["note_id"]))
+    assert first_note.frontmatter.session_id == "sess-dedup-123"
+    assert first_note.frontmatter.rescued_from == "claude-code"
+
+    # Manually change status and add a custom Obsidian section to verify both update & preservation.
+    vault.checkpoint_task(
+        first_note.frontmatter.id,
+        current_state="Temporarily changed",
+        next_step="Temp next",
+        agent="claude-code",
+        status="in-progress",
+    )
+
+    second = pipeline.rescue(agent="claude-code", project="demo-app")
+    assert second["status"] == "ok"
+    assert second["note_id"] == first["note_id"]
+    assert second["note_path"] == first["note_path"]
+
+    active_after_second = list((tmp_vault / "active").glob("*.md"))
+    assert len(active_after_second) == 1
+
+    updated = vault.get_note(str(second["note_id"]))
+    assert updated.frontmatter.session_id == "sess-dedup-123"
+    assert updated.frontmatter.status == "handoff-ready"
+    assert updated.frontmatter.title == "Updated Rescue Title"
+    assert updated.frontmatter.updated >= first_note.frontmatter.updated
+    assert vault.get_note(updated.frontmatter.id, section="Goal").body.strip() == "Goal v2"
+    assert vault.get_note(updated.frontmatter.id, section="Current State").body.strip() == "State v2"
+    assert "Decision v2" in vault.get_note(updated.frontmatter.id, section="Decisions Made").body
+    assert vault.get_note(updated.frontmatter.id, section="Next Concrete Step").body.strip() == "Next v2"
+    assert "Blocker v2" in vault.get_note(updated.frontmatter.id, section="Blockers / Open Questions").body
+
+    activity_lines = [
+        ln
+        for ln in vault.get_note(updated.frontmatter.id, section="Activity Log").body.splitlines()
+        if ln.strip().startswith("- ")
+    ]
+    assert len(activity_lines) >= 3  # initial rescue + checkpoint + second rescue
+
+    # A different session_id still creates a separate active note.
+    fake_adapter.find_latest.return_value = RawSessionExtract(
+        agent="claude-code",
+        session_id="sess-dedup-456",
+        project_hint="demo-app",
+        updated_at=datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc),
+        turns=["USER: Different session"],
+        source_path=tmp_path / "dedup2.jsonl",
+    )
+    monkeypatch.setattr(ollama, "generate", lambda *args, **kwargs: None)
+    third = pipeline.rescue(agent="claude-code", project="demo-app")
+    assert third["note_id"] != first["note_id"]
+    assert len(list((tmp_vault / "active").glob("*.md"))) == 2
+

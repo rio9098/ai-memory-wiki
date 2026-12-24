@@ -9,13 +9,24 @@ from pathlib import Path
 
 from brain_wiki.indexer import Tier1Indexer
 from brain_wiki.llm_client import LLMClient
-from brain_wiki.models import NoteFrontmatter
+from brain_wiki.locking import vault_lock
+from brain_wiki.models import NoteFrontmatter, NoteRecord
 from brain_wiki.redaction import redact_secrets
 from brain_wiki.rescue.antigravity import AntigravityAdapter
 from brain_wiki.rescue.base import RawSessionExtract, RescueAdapter, trim_turns
 from brain_wiki.rescue.claude import ClaudeCodeAdapter
 from brain_wiki.rescue.kilocode import KiloCodeAdapter
-from brain_wiki.vault import VaultStore, _format_bullets, _format_ts, _project_parts, _render_note, _slugify
+from brain_wiki.vault import (
+    VaultStore,
+    _dedupe_append,
+    _format_bullets,
+    _format_ts,
+    _project_parts,
+    _render_note,
+    _slugify,
+    _split_sections,
+    _upsert_sections,
+)
 
 _AGENT_ALIASES: dict[str, str] = {
     "auto": "auto",
@@ -120,6 +131,30 @@ def _build_preview(current_state: str, next_step: str) -> str:
     if len(collapsed) <= _PREVIEW_MAX_CHARS:
         return collapsed
     return collapsed[: _PREVIEW_MAX_CHARS - 3].rstrip() + "..."
+
+
+def _find_existing_rescue_note(
+    vault: VaultStore,
+    session_ids: set[str],
+    agent: str,
+) -> NoteRecord | None:
+    for note in vault.list_active():
+        fm = note.frontmatter
+        if fm.rescued_from == agent and fm.session_id in session_ids:
+            return note
+    return None
+
+
+def _append_activity_entry(body: str, entry: str) -> str:
+    _, sections = _split_sections(body)
+    existing_lines: list[str] = []
+    for heading, _, content in sections:
+        if heading.lower() == "activity log":
+            existing_lines = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+            break
+    bullet = entry if entry.startswith("- ") else f"- {entry}"
+    existing_lines.append(bullet)
+    return _upsert_sections(body, "", replace={"Activity Log": "\n".join(existing_lines)})
 
 
 class RescuePipeline:
@@ -251,44 +286,83 @@ class RescuePipeline:
         slug = _slugify(title)[:_MAX_SLUG_CHARS].rstrip("-") or "note"
         base_id = f"rescued-{now.strftime('%Y%m%d-%H%M%S')}-{slug}"
         active_dir = self.vault.vault_path / "active"
-        note_id = _dedup_rescued_id(active_dir, base_id)
-        target_path = active_dir / f"{note_id}.md"
         project_link, _, _ = _project_parts(project)
-
-        fm = NoteFrontmatter(
-            id=note_id,
-            title=title,
-            type="active-task",
-            status="handoff-ready",
-            project=project_link,
-            agents=[extract.agent],
-            tags=["rescued", extract.agent],
-            created=now,
-            updated=now,
-            rescued_from=extract.agent,
+        session_keys = {safe_session_id, extract.session_id}
+        activity_entry = (
+            f"{_format_ts(now)} [{extract.agent}]: Rescued session `{safe_session_id}` "
+            f"(mode: {mode}, redactions: {redactions_count})."
         )
-        body = "\n\n".join(
-            [
-                f"# {title}",
-                f"## Goal\n\n{goal}",
-                f"## Current State\n\n{current_state}",
-                f"## Decisions Made\n\n{_format_bullets(decisions, empty_placeholder='- _None recorded yet._')}",
-                f"## Next Concrete Step\n\n{next_step}",
-                f"## Blockers / Open Questions\n\n{_format_bullets(blockers)}",
-                (
-                    f"## Activity Log\n\n"
-                    f"- {_format_ts(now)} [{extract.agent}]: Rescued session `{safe_session_id}` "
-                    f"(mode: {mode}, redactions: {redactions_count})."
-                ),
-            ]
-        )
+        decisions_md = _format_bullets(decisions, empty_placeholder="- _None recorded yet._")
+        blockers_md = _format_bullets(blockers)
 
-        if not dry_run:
-            if project and project.strip():
-                self.vault._ensure_project_hub(project=project, agent=extract.agent, now=now)
-            self.vault._atomic_write_text(target_path, _render_note(fm, body))
-            self.indexer.rebuild_markdown_indexes()
-            self.indexer.sync_cache()
+        def _prepare_note(existing: NoteRecord | None) -> tuple[str, Path, NoteFrontmatter, str]:
+            if existing is not None:
+                upd_fm = existing.frontmatter.model_copy(
+                    update={
+                        "title": title,
+                        "status": "handoff-ready",
+                        "project": project_link if project_link is not None else existing.frontmatter.project,
+                        "agents": _dedupe_append(existing.frontmatter.agents, [extract.agent]),
+                        "tags": _dedupe_append(existing.frontmatter.tags, ["rescued", extract.agent]),
+                        "updated": now,
+                        "rescued_from": extract.agent,
+                        "session_id": safe_session_id,
+                    }
+                )
+                upd_body = _upsert_sections(
+                    existing.body,
+                    title,
+                    replace={
+                        "Goal": goal,
+                        "Current State": current_state,
+                        "Decisions Made": decisions_md,
+                        "Next Concrete Step": next_step,
+                        "Blockers / Open Questions": blockers_md,
+                    },
+                )
+                upd_body = _append_activity_entry(upd_body, activity_entry)
+                return existing.frontmatter.id, existing.path, upd_fm, upd_body
+
+            new_id = _dedup_rescued_id(active_dir, base_id)
+            new_path = active_dir / f"{new_id}.md"
+            new_fm = NoteFrontmatter(
+                id=new_id,
+                title=title,
+                type="active-task",
+                status="handoff-ready",
+                project=project_link,
+                agents=[extract.agent],
+                tags=["rescued", extract.agent],
+                created=now,
+                updated=now,
+                rescued_from=extract.agent,
+                session_id=safe_session_id,
+            )
+            new_body = "\n\n".join(
+                [
+                    f"# {title}",
+                    f"## Goal\n\n{goal}",
+                    f"## Current State\n\n{current_state}",
+                    f"## Decisions Made\n\n{decisions_md}",
+                    f"## Next Concrete Step\n\n{next_step}",
+                    f"## Blockers / Open Questions\n\n{blockers_md}",
+                    f"## Activity Log\n\n- {activity_entry}",
+                ]
+            )
+            return new_id, new_path, new_fm, new_body
+
+        if dry_run:
+            existing = _find_existing_rescue_note(self.vault, session_keys, extract.agent)
+            note_id, target_path, _, _ = _prepare_note(existing)
+        else:
+            with vault_lock(self.vault.vault_path):
+                existing = _find_existing_rescue_note(self.vault, session_keys, extract.agent)
+                note_id, target_path, fm, body = _prepare_note(existing)
+                if project and project.strip():
+                    self.vault._ensure_project_hub(project=project, agent=extract.agent, now=now)
+                self.vault._atomic_write_text(target_path, _render_note(fm, body))
+                self.indexer.rebuild_markdown_indexes()
+                self.indexer.sync_cache()
 
         return {
             "status": "ok",

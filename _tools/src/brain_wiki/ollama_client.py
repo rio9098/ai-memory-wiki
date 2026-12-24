@@ -65,8 +65,14 @@ class OllamaClient:
         prompt: str,
         system: str | None = None,
         json_mode: bool = False,
+        think: bool | None = None,
     ) -> str | None:
-        """Call ``POST /api/generate`` with ``keep_alive`` set; return None on any error."""
+        """Call ``POST /api/generate`` with ``keep_alive`` set; return None on any error.
+
+        When ``json_mode=True`` and ``think is None``, sends ``"think": False`` so thinking
+        models return structured JSON promptly. Retries once without ``"think"`` if an older
+        Ollama server responds with HTTP 400.
+        """
         payload: dict[str, object] = {
             "model": self.model,
             "prompt": prompt,
@@ -77,6 +83,9 @@ class OllamaClient:
             payload["system"] = system
         if json_mode:
             payload["format"] = "json"
+        effective_think = False if (json_mode and think is None) else think
+        if effective_think is not None:
+            payload["think"] = effective_think
 
         try:
             response = httpx.post(
@@ -84,6 +93,13 @@ class OllamaClient:
                 json=payload,
                 timeout=self.timeout,
             )
+            if response.status_code == 400 and "think" in payload:
+                retry_payload = {k: v for k, v in payload.items() if k != "think"}
+                response = httpx.post(
+                    f"{self.host}/api/generate",
+                    json=retry_payload,
+                    timeout=self.timeout,
+                )
             response.raise_for_status()
             data = response.json()
         except (httpx.HTTPError, ValueError, OSError):

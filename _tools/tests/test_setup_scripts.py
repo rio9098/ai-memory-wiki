@@ -62,7 +62,7 @@ def test_setup_docs_and_scripts_exist_with_required_sections_and_flags() -> None
     assert b"\r\n" not in sh_bytes, "scripts/setup.sh must use LF line endings only (no CRLF)"
     sh_text = sh_bytes.decode("utf-8")
     assert sh_text.startswith("#!/usr/bin/env bash\n"), "scripts/setup.sh must start with #!/usr/bin/env bash"
-    for token in ("--provider", "--base-url", "--skip-ollama", "--skip-connect", "--model", "--dry-run", "BRAIN_LLM_PROVIDER"):
+    for token in ("--provider", "--base-url", "--skip-ollama", "--skip-connect", "--model", "--dry-run", "BRAIN_LLM_PROVIDER", "umask 077"):
         assert token in sh_text, f"scripts/setup.sh missing required flag: {token}"
     assert "|| DOCTOR_EXIT=$?" in sh_text, "scripts/setup.sh must preserve brain doctor exit code with || DOCTOR_EXIT=$?"
     assert "if ! uv run --directory \"${TOOLS_DIR}\" brain doctor" not in sh_text, (
@@ -106,8 +106,13 @@ def test_gitignore_template_mode_ignores_personal_memory_but_keeps_structure() -
         "_index/graphify-out/*",
         "!_index/graphify-out/.gitkeep",
         ".env",
+        ".env.*",
+        "!.env.example",
+        "*.db",
+        "*.sqlite",
     ):
         assert required in gitignore, f".gitignore missing template-mode rule: {required}"
+    assert "docs/superpowers/" not in gitignore
 
 
 def test_setup_ps1_parses_cleanly_under_powershell() -> None:
@@ -158,41 +163,46 @@ def test_setup_sh_parses_cleanly_under_bash() -> None:
     assert proc.returncode == 0, f"setup.sh failed bash -n:\n{proc.stdout}\n{proc.stderr}"
 
 
-def _assert_generated_openai_env(env_bytes: bytes) -> None:
+def _assert_generated_openai_env(env_bytes: bytes, *, expected_model: str | None) -> None:
     assert not env_bytes.startswith(b"\xef\xbb\xbf"), "Generated .env must not have UTF-8 BOM"
     lines = env_bytes.decode("utf-8").splitlines()
 
     assert lines.count("BRAIN_LLM_PROVIDER=openai") == 1
-    assert lines.count("BRAIN_LLM_MODEL=openai/gpt-4o-mini") == 1
     assert lines.count("BRAIN_LLM_BASE_URL=https://openrouter.ai/api/v1") == 1
 
-    # No duplicate active assignments for provider, model, or base URL.
     assert sum(1 for ln in lines if ln.startswith("BRAIN_LLM_PROVIDER=")) == 1
-    assert sum(1 for ln in lines if ln.startswith("BRAIN_LLM_MODEL=")) == 1
     assert sum(1 for ln in lines if ln.startswith("BRAIN_LLM_BASE_URL=")) == 1
 
+    if expected_model is not None:
+        assert lines.count(f"BRAIN_LLM_MODEL={expected_model}") == 1
+        assert sum(1 for ln in lines if ln.startswith("BRAIN_LLM_MODEL=")) == 1
+    else:
+        assert sum(1 for ln in lines if ln.startswith("BRAIN_LLM_MODEL=")) == 0
+        assert "# BRAIN_LLM_MODEL=" in lines
+
     # Indented commented example lines from .env.example remain completely untouched.
-    assert "#   BRAIN_LLM_MODEL=gpt-4o-mini" in lines
+    assert "#   BRAIN_LLM_MODEL=gpt-5.4-mini" in lines
     assert "#   BRAIN_LLM_MODEL=meta/llama-3.3-70b-instruct" in lines
-    assert "#   BRAIN_LLM_MODEL=claude-3-5-haiku-latest" in lines
+    assert "#   BRAIN_LLM_MODEL=claude-haiku-5-5" in lines
     assert "#   BRAIN_LLM_BASE_URL=https://openrouter.ai/api/v1" in lines
     assert "#   BRAIN_LLM_BASE_URL=https://integrate.api.nvidia.com/v1" in lines
     assert "#   BRAIN_LLM_BASE_URL=http://127.0.0.1:1234/v1" in lines
 
 
-def test_setup_ps1_generates_single_cloud_env_entries_and_keeps_examples_commented(tmp_path: Path) -> None:
-    if sys.platform != "win32":
-        pytest.skip("PowerShell execution test runs on Windows")
-
+def _run_ps1_env_step(tmp_path: Path, *, provider: str, base_url: str, model: str, name: str) -> bytes:
     ps_exe = shutil.which("powershell.exe") or shutil.which("powershell")
     if not ps_exe:
         pytest.skip("powershell.exe not available")
 
-    env_example = tmp_path / ".env.example"
-    env_file = tmp_path / ".env"
+    env_example = tmp_path / f"{name}.env.example"
+    env_file = tmp_path / f"{name}.env"
     env_example.write_bytes((REPO_ROOT / ".env.example").read_bytes())
 
     ps1_text = SETUP_PS1.read_text(encoding="utf-8")
+    model_init_start = ps1_text.index("$EffectiveModel = $Model")
+    model_init_end = ps1_text.index("$VaultRoot = Split-Path")
+    model_init_block = ps1_text[model_init_start:model_init_end]
+
     step3_start = ps1_text.index("# Step 3: Initialize .env")
     step3_end = ps1_text.index("# Step 4:")
     step3_block = ps1_text[step3_start:step3_end]
@@ -211,16 +221,17 @@ def test_setup_ps1_generates_single_cloud_env_entries_and_keeps_examples_comment
             f"$EnvExample = {_ps_quote(str(env_example))}",
             f"$EnvFile = {_ps_quote(str(env_file))}",
             "$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)",
-            "$Provider = 'openai'",
-            "$BaseUrl = 'https://openrouter.ai/api/v1'",
-            "$EffectiveModel = 'openai/gpt-4o-mini'",
+            f"$Provider = {_ps_quote(provider)}",
+            f"$BaseUrl = {_ps_quote(base_url)}",
+            f"$Model = {_ps_quote(model)}",
             "$DryRun = $false",
+            model_init_block,
             "function Write-Step { param([string]$Message) }",
             new_hex_fn,
             step3_block,
         ]
     )
-    script_path = tmp_path / "run_step3.ps1"
+    script_path = tmp_path / f"run_{name}.ps1"
     script_path.write_text(harness, encoding="ascii")
 
     proc = subprocess.run(
@@ -231,10 +242,33 @@ def test_setup_ps1_generates_single_cloud_env_entries_and_keeps_examples_comment
         check=False,
     )
     assert proc.returncode == 0, f"setup.ps1 Step 3 failed:\n{proc.stdout}\n{proc.stderr}"
-    _assert_generated_openai_env(env_file.read_bytes())
+    return env_file.read_bytes()
 
 
-def test_setup_sh_generates_single_cloud_env_entries_and_keeps_examples_commented(tmp_path: Path) -> None:
+def test_setup_ps1_generates_single_cloud_env_entries_and_keeps_examples_commented(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("PowerShell execution test runs on Windows")
+
+    explicit = _run_ps1_env_step(
+        tmp_path,
+        provider="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="openai/gpt-5.4-mini",
+        name="ps_explicit",
+    )
+    _assert_generated_openai_env(explicit, expected_model="openai/gpt-5.4-mini")
+
+    omitted = _run_ps1_env_step(
+        tmp_path,
+        provider="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="",
+        name="ps_omitted",
+    )
+    _assert_generated_openai_env(omitted, expected_model=None)
+
+
+def _run_sh_env_step(tmp_path: Path, *, provider: str, base_url: str, model: str, name: str) -> bytes:
     bash_exe: str | None
     if sys.platform == "win32":
         bash_exe = str(GIT_BASH_WIN) if GIT_BASH_WIN.is_file() else None
@@ -244,11 +278,15 @@ def test_setup_sh_generates_single_cloud_env_entries_and_keeps_examples_commente
     if not bash_exe:
         pytest.skip("Git Bash (or POSIX bash) not available")
 
-    env_example = tmp_path / ".env.example"
-    env_file = tmp_path / ".env"
+    env_example = tmp_path / f"{name}.env.example"
+    env_file = tmp_path / f"{name}.env"
     env_example.write_bytes((REPO_ROOT / ".env.example").read_bytes())
 
     sh_text = SETUP_SH.read_text(encoding="utf-8")
+    model_init_start = sh_text.index('if [[ -z "${MODEL}" && "${PROVIDER}" == "ollama" ]]; then')
+    model_init_end = sh_text.index("log_step() {")
+    model_init_block = sh_text[model_init_start:model_init_end]
+
     fn_start = sh_text.index("write_env_file() {")
     fn_end = sh_text.index('echo "ai-memory-wiki bootstrap')
     write_env_fn = sh_text[fn_start:fn_end]
@@ -264,9 +302,10 @@ def test_setup_sh_generates_single_cloud_env_entries_and_keeps_examples_commente
             f'python3() {{ "{py_posix}" "$@"; }}',
             f'ENV_EXAMPLE="{ex_posix}"',
             f'ENV_FILE="{tgt_posix}"',
-            'PROVIDER="openai"',
-            'BASE_URL="https://openrouter.ai/api/v1"',
-            'MODEL="openai/gpt-4o-mini"',
+            f'PROVIDER="{provider}"',
+            f'BASE_URL="{base_url}"',
+            f'MODEL="{model}"',
+            model_init_block,
             'generate_hex_token() { printf "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n"; }',
             write_env_fn,
             "write_env_file",
@@ -280,4 +319,24 @@ def test_setup_sh_generates_single_cloud_env_entries_and_keeps_examples_commente
         check=False,
     )
     assert proc.returncode == 0, f"setup.sh write_env_file failed:\n{proc.stdout}\n{proc.stderr}"
-    _assert_generated_openai_env(env_file.read_bytes())
+    return env_file.read_bytes()
+
+
+def test_setup_sh_generates_single_cloud_env_entries_and_keeps_examples_commented(tmp_path: Path) -> None:
+    explicit = _run_sh_env_step(
+        tmp_path,
+        provider="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="openai/gpt-5.4-mini",
+        name="sh_explicit",
+    )
+    _assert_generated_openai_env(explicit, expected_model="openai/gpt-5.4-mini")
+
+    omitted = _run_sh_env_step(
+        tmp_path,
+        provider="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="",
+        name="sh_omitted",
+    )
+    _assert_generated_openai_env(omitted, expected_model=None)

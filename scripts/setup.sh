@@ -29,8 +29,10 @@ Options:
   --skip-ollama      Skip installing Ollama and pulling the target model.
   --skip-connect     Skip running `brain connect --auto` and `brain connect hermes`.
   --model <name>     Model to configure in .env (when creating .env) and pull for Ollama
-                     (defaults: ollama=qwen3:8b, openai=gpt-4o-mini,
-                     anthropic=claude-3-5-haiku-latest, gemini=gemini-2.5-flash, none="").
+                     (defaults to qwen3:8b for ollama; for non-ollama providers, omitting
+                     --model leaves BRAIN_LLM_MODEL blank so config.py defaults apply:
+                     openai=gpt-5.4-mini, anthropic=claude-haiku-5-5,
+                     gemini=gemini-3.8-flash, none="").
   --dry-run          Preview planned actions with zero mutations to the system or .env.
   -h, --help         Show this help message and exit.
 EOF
@@ -119,14 +121,8 @@ case "${PROVIDER}" in
         ;;
 esac
 
-if [[ -z "${MODEL}" ]]; then
-    case "${PROVIDER}" in
-        ollama)    MODEL="qwen3:8b" ;;
-        openai)    MODEL="gpt-4o-mini" ;;
-        anthropic) MODEL="claude-3-5-haiku-latest" ;;
-        gemini)    MODEL="gemini-2.5-flash" ;;
-        none)      MODEL="" ;;
-    esac
+if [[ -z "${MODEL}" && "${PROVIDER}" == "ollama" ]]; then
+    MODEL="qwen3:8b"
 fi
 
 log_step() {
@@ -169,13 +165,15 @@ write_env_file() {
         py_bin="${VENV_DIR}/bin/python"
     fi
 
-    BRAIN_SETUP_EXAMPLE="${ENV_EXAMPLE}" \
-    BRAIN_SETUP_TARGET="${ENV_FILE}" \
-    BRAIN_SETUP_TOKEN="${token}" \
-    BRAIN_SETUP_PROVIDER="${PROVIDER}" \
-    BRAIN_SETUP_BASE_URL="${BASE_URL}" \
-    BRAIN_SETUP_MODEL="${MODEL}" \
-    "${py_bin}" - <<'PY'
+    (
+        umask 077
+        BRAIN_SETUP_EXAMPLE="${ENV_EXAMPLE}" \
+        BRAIN_SETUP_TARGET="${ENV_FILE}" \
+        BRAIN_SETUP_TOKEN="${token}" \
+        BRAIN_SETUP_PROVIDER="${PROVIDER}" \
+        BRAIN_SETUP_BASE_URL="${BASE_URL}" \
+        BRAIN_SETUP_MODEL="${MODEL}" \
+        "${py_bin}" - <<'PY'
 import os
 import re
 from pathlib import Path
@@ -227,6 +225,7 @@ if not token_set:
 
 target_path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
 PY
+    )
     chmod 600 "${ENV_FILE}" 2>/dev/null || true
 }
 

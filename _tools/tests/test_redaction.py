@@ -134,3 +134,51 @@ def test_redact_secrets_handles_truncated_pem_fine_grained_pat_hyphens_and_space
     assert 'MY_SECRET="[REDACTED]"' in redacted
     assert "MY_SECRET='[REDACTED]'" in redacted
     assert redact_secrets(redacted) == (redacted, 0)
+
+
+def test_redact_secrets_additional_patterns_prose_safety_and_idempotency() -> None:
+    prose = (
+        "Use Basic authentication and Basic Authentication headers; "
+        "token = None in Python; visit https://example.com/docs/path."
+    )
+    assert redact_secrets(prose) == (prose, 0)
+
+    sample = "\n".join(
+        [
+            "aws_a=AKIAIOSFODNN7EXAMPLE",
+            "aws_b=ASIA1234567890ABCDEF",
+            "Authorization: Basic dXNlcjpwYXNzMTIzNDU2",
+            "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l",
+            "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "db=postgres://admin:s3cr3tpass@db.internal:5432/app",
+            "https://user:pass123@git.example.com/repo.git",
+            "stripe1=sk_live_1234567890abcdef1234",
+            "stripe2=rk_test_1234567890abcdef1234",
+            "npm_tok=npm_1234567890abcdefghijklmnopqrstuvwxyz",
+            "nim=nvapi-1234567890abcdefghij_klmnop",
+            "groq=gsk_1234567890abcdefghijklmnop",
+        ]
+    )
+    redacted, count = redact_secrets(sample)
+    assert count == 12
+    for leaked in (
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIA1234567890ABCDEF",
+        "dXNlcjpwYXNzMTIzNDU2",
+        "YWxhZGRpbjpvcGVuc2VzYW1l",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "admin:s3cr3tpass",
+        "user:pass123",
+        "sk_live_1234567890abcdef1234",
+        "rk_test_1234567890abcdef1234",
+        "npm_1234567890abcdefghijklmnopqrstuvwxyz",
+        "nvapi-1234567890abcdefghij_klmnop",
+        "gsk_1234567890abcdefghijklmnop",
+    ):
+        assert leaked not in redacted, f"secret leaked: {leaked}"
+
+    assert "Authorization: Basic [REDACTED]" in redacted
+    assert "db=postgres://[REDACTED]@db.internal:5432/app" in redacted
+    assert "https://[REDACTED]@git.example.com/repo.git" in redacted
+    assert redact_secrets(redacted) == (redacted, 0)
+

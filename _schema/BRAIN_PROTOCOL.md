@@ -11,7 +11,7 @@ Shared memory lives in plain Markdown inside this Obsidian vault. You interact w
 5. **Preserve history with `supersedes`:** When a new decision or fact replaces an older note, pass `supersedes` to `brain_save_knowledge` instead of silently overwriting or deleting history.
 6. **Query before assuming:** Call `brain_query` before assuming past architectural decisions, conventions, or project history. Use `brain_get_note` only for specific notes or sections you need.
 7. **Protect immutable sources:** Never overwrite or modify files under `raw/`. Read and cite them with wikilinks such as `[[raw/source-name]]`.
-8. **Never store secrets:** Do not write API keys, tokens, passwords, private keys, or `.env` values into notes or checkpoints.
+8. **Never intentionally store secrets:** Automated secret redaction is best-effort only. Do not write API keys, tokens, passwords, private keys, or `.env` values into notes or checkpoints.
 
 ## Handoff Target
 

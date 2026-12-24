@@ -473,3 +473,69 @@ def test_atomic_write_retries_transient_permission_error(
     parts = seen_tmp_names[0].split(".tmp.", 1)[1].split(".")
     assert len(parts) == 3
     assert len(parts[2]) == 32
+
+
+def test_vault_lock_is_reentrant_same_thread_and_excludes_other_processes(tmp_vault: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    from brain_wiki.locking import vault_lock
+
+    # Re-entrant acquisition on the same thread never deadlocks.
+    with vault_lock(tmp_vault, timeout=1.0):
+        with vault_lock(tmp_vault, timeout=0.5):
+            lock_file = tmp_vault / "_index" / ".cache" / "vault.lock"
+            assert lock_file.is_file()
+
+    # Cross-process exclusion: child holds lock, parent times out, then succeeds after release.
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    holder_code = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {src_root!r})",
+            "from pathlib import Path",
+            "from brain_wiki.locking import vault_lock",
+            "v = Path(sys.argv[1])",
+            "with vault_lock(v, timeout=5.0):",
+            "    print('LOCKED', flush=True)",
+            "    sys.stdin.readline()",
+            "    print('RELEASED', flush=True)",
+        ]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(tmp_vault)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == "LOCKED", f"child failed: {proc.stderr.read() if proc.stderr else ''}"
+
+        with pytest.raises(TimeoutError):
+            with vault_lock(tmp_vault, timeout=0.25):
+                pytest.fail("parent acquired lock while child process held it")
+
+        # Release child slightly after parent starts waiting -> parent acquires cleanly.
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            assert proc.stdin is not None
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+
+        import threading
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+        with vault_lock(tmp_vault, timeout=3.0):
+            pass
+        releaser.join(timeout=2.0)
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+

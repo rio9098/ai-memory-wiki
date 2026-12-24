@@ -69,12 +69,33 @@ def test_ollama_client_always_sends_keep_alive_and_handles_offline(monkeypatch) 
     assert post["json"]["stream"] is False
     assert post["json"]["keep_alive"] == "5m"
     assert post["json"]["format"] == "json"
+    assert post["json"]["think"] is False
     assert post["json"]["system"] == "Return JSON"
 
-    # Non-JSON mode still sends keep_alive and omits format.
+    # Non-JSON mode still sends keep_alive and omits format and think.
     client.generate("Summarize")
     assert captured_posts[1]["json"]["keep_alive"] == "5m"
     assert "format" not in captured_posts[1]["json"]
+    assert "think" not in captured_posts[1]["json"]
+
+    # Explicit think overrides default cleanly.
+    client.generate("Reason carefully", json_mode=True, think=True)
+    assert captured_posts[2]["json"]["think"] is True
+
+    # HTTP 400 from an older Ollama that rejects "think" retries once without "think".
+    retry_posts: list[dict[str, Any]] = []
+
+    def fake_post_400_once(url: str, *, json: dict[str, Any], timeout: float) -> _FakeResponse:
+        retry_posts.append(dict(json))
+        if len(retry_posts) == 1:
+            return _FakeResponse(400, {"error": "unknown field think"})
+        return _FakeResponse(200, {"response": '{"retried": true}'})
+
+    monkeypatch.setattr(httpx, "post", fake_post_400_once)
+    assert client.generate("Extract", json_mode=True) == '{"retried": true}'
+    assert len(retry_posts) == 2
+    assert retry_posts[0]["think"] is False
+    assert "think" not in retry_posts[1]
 
     # Offline / connection error degrades gracefully without raising.
     def fail_connect(*args: Any, **kwargs: Any) -> _FakeResponse:

@@ -12,16 +12,28 @@ _PEM_PRIVATE_KEY_RE = re.compile(
 _BEARER_TOKEN_RE = re.compile(
     r"(?i)\b(Bearer\s+)(?=[A-Za-z0-9._~+/=-]*[\d_~+/=]|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)([A-Za-z0-9._~+/=-]{10,})"
 )
+_BASIC_AUTH_RE = re.compile(
+    r"(?i:\b(Basic\s+))(?=[A-Za-z0-9+/]*[\d+/=]|[A-Za-z]*[a-z][A-Z]|[A-Za-z]*[A-Z]{2}[a-z])([A-Za-z0-9+/]{12,}={0,2})"
+)
+_URL_CRED_RE = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#@:]+:[^\s/?#@]+)(@)"
+)
 _ENV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:api[-_]?key|secret|token|password))(\s*[:=]\s*)"
     r"(?:\"([^\n\"]{8,})\"|'([^\n']{8,})'|([^\s'\"]{8,}))"
 )
 _RAW_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bgsk_[A-Za-z0-9]{20,}"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"\bxox[baprs]-[0-9A-Za-z-]+"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
 
 
@@ -45,12 +57,19 @@ def redact_secrets(text: str) -> tuple[str, int]:
         total += 1
         return REDACTED_MARKER
 
-    def _replace_bearer(match: re.Match[str]) -> str:
+    def _replace_auth_scheme(match: re.Match[str]) -> str:
         nonlocal total
         if _is_already_redacted(match.group(2)):
             return match.group(0)
         total += 1
         return f"{match.group(1)}{REDACTED_MARKER}"
+
+    def _replace_url_cred(match: re.Match[str]) -> str:
+        nonlocal total
+        if _is_already_redacted(match.group(2)):
+            return match.group(0)
+        total += 1
+        return f"{match.group(1)}{REDACTED_MARKER}{match.group(3)}"
 
     def _replace_env_secret(match: re.Match[str]) -> str:
         nonlocal total
@@ -72,7 +91,9 @@ def redact_secrets(text: str) -> tuple[str, int]:
         return REDACTED_MARKER
 
     redacted = _PEM_PRIVATE_KEY_RE.sub(_replace_pem, text)
-    redacted = _BEARER_TOKEN_RE.sub(_replace_bearer, redacted)
+    redacted = _BEARER_TOKEN_RE.sub(_replace_auth_scheme, redacted)
+    redacted = _BASIC_AUTH_RE.sub(_replace_auth_scheme, redacted)
+    redacted = _URL_CRED_RE.sub(_replace_url_cred, redacted)
     redacted = _ENV_SECRET_RE.sub(_replace_env_secret, redacted)
     for pattern in _RAW_TOKEN_PATTERNS:
         redacted = pattern.sub(_replace_raw, redacted)

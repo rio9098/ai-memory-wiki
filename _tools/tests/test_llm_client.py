@@ -85,7 +85,7 @@ def test_config_provider_resolution_fallbacks_and_bom(tmp_vault: Path, monkeypat
     cfg_gemini = BrainConfig.from_env(vault_override=tmp_vault)
     assert cfg_gemini.llm_provider == "gemini"
     assert cfg_gemini.llm_api_key == "g-fallback-key"
-    assert cfg_gemini.effective_llm_model == "gemini-2.5-flash"
+    assert cfg_gemini.effective_llm_model == "gemini-3.8-flash"
 
     # GEMINI_API_KEY takes precedence over GOOGLE_API_KEY; BRAIN_LLM_API_KEY beats both.
     monkeypatch.setenv("GEMINI_API_KEY", "g-primary-key")
@@ -100,7 +100,7 @@ def test_config_provider_resolution_fallbacks_and_bom(tmp_vault: Path, monkeypat
             [
                 "BRAIN_LLM_PROVIDER=openai",
                 "OPENAI_BASE_URL=https://openrouter.ai/api/v1",
-                "OPENAI_MODEL=openai/gpt-4o-mini",
+                "OPENAI_MODEL=openai/gpt-5.4-mini",
                 "OPENAI_API_KEY=sk-openai-fallback",
             ]
         )
@@ -110,7 +110,7 @@ def test_config_provider_resolution_fallbacks_and_bom(tmp_vault: Path, monkeypat
     cfg_oa = BrainConfig.from_env(vault_override=tmp_vault)
     assert cfg_oa.llm_provider == "openai"
     assert cfg_oa.llm_base_url == "https://openrouter.ai/api/v1"
-    assert cfg_oa.effective_llm_model == "openai/gpt-4o-mini"
+    assert cfg_oa.effective_llm_model == "openai/gpt-5.4-mini"
     assert cfg_oa.llm_api_key == "sk-openai-fallback"
 
     monkeypatch.setenv("BRAIN_LLM_BASE_URL", "https://api.groq.com/openai/v1")
@@ -127,7 +127,7 @@ def test_config_provider_resolution_fallbacks_and_bom(tmp_vault: Path, monkeypat
     cfg_ant = BrainConfig.from_env(vault_override=tmp_vault)
     assert cfg_ant.llm_provider == "anthropic"
     assert cfg_ant.llm_api_key == "sk-ant-1"
-    assert cfg_ant.effective_llm_model == "claude-3-5-haiku-latest"
+    assert cfg_ant.effective_llm_model == "claude-haiku-5-5"
 
     # Zero-LLM mode.
     _clear_env(monkeypatch)
@@ -163,7 +163,7 @@ def test_openai_compatible_client_availability_400_fallback_and_fences(monkeypat
     monkeypatch.setattr(httpx, "get", fake_get)
 
     # Remote endpoint checks bool(api_key) with zero network requests.
-    remote_no_key = OpenAICompatibleClient(base_url="https://openrouter.ai/api/v1", model="openai/gpt-4o-mini")
+    remote_no_key = OpenAICompatibleClient(base_url="https://openrouter.ai/api/v1", model="openai/gpt-5.4-mini")
     assert remote_no_key.is_available() is False
     assert get_calls == []
     level, detail = remote_no_key.status_summary()
@@ -172,7 +172,7 @@ def test_openai_compatible_client_availability_400_fallback_and_fences(monkeypat
 
     remote = OpenAICompatibleClient(
         base_url="https://openrouter.ai/api/v1/",
-        model="openai/gpt-4o-mini",
+        model="openai/gpt-5.4-mini",
         api_key=secret_key,
     )
     assert remote.is_available() is True
@@ -234,12 +234,12 @@ def test_anthropic_client_headers_blocks_and_errors(monkeypatch: pytest.MonkeyPa
     secret_key = "sk-ant-secret-value-123"
     captured: list[dict[str, Any]] = []
 
-    no_key = AnthropicClient(model="claude-3-5-haiku-latest")
+    no_key = AnthropicClient(model="claude-haiku-5-5")
     assert no_key.is_available() is False
     assert no_key.generate("Hi") is None
     assert no_key.status_summary()[0] == "WARN"
 
-    client = AnthropicClient(model="claude-3-5-haiku-latest", api_key=secret_key)
+    client = AnthropicClient(model="claude-haiku-5-5", api_key=secret_key)
     assert client.is_available() is True
     level, detail = client.status_summary()
     assert level == "PASS"
@@ -268,7 +268,7 @@ def test_anthropic_client_headers_blocks_and_errors(monkeypatch: pytest.MonkeyPa
 
     # Base URL already ending in /v1 does not duplicate /v1/v1.
     v1_client = AnthropicClient(
-        model="claude-3-5-haiku-latest",
+        model="claude-haiku-5-5",
         api_key=secret_key,
         base_url="https://proxy.example.test/v1",
     )
@@ -284,12 +284,12 @@ def test_gemini_client_sends_key_in_header_not_url(monkeypatch: pytest.MonkeyPat
     secret_key = "AIzaTestSecretHeaderOnly999"
     captured: list[dict[str, Any]] = []
 
-    no_key = GeminiClient(model="gemini-2.5-flash")
+    no_key = GeminiClient(model="gemini-3.8-flash")
     assert no_key.is_available() is False
     assert no_key.generate("Hi") is None
     assert no_key.status_summary()[0] == "WARN"
 
-    client = GeminiClient(model="gemini-2.5-flash", api_key=secret_key)
+    client = GeminiClient(model="gemini-3.8-flash", api_key=secret_key)
     assert client.is_available() is True
     level, detail = client.status_summary()
     assert level == "PASS"
@@ -310,7 +310,7 @@ def test_gemini_client_sends_key_in_header_not_url(monkeypatch: pytest.MonkeyPat
     out = client.generate("Plan", system="Return JSON", json_mode=True)
     assert out == '{"goal": "ship"}'
     url = captured[0]["url"]
-    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
     assert secret_key not in url
     assert "key=" not in url
     assert captured[0]["headers"]["x-goog-api-key"] == secret_key
@@ -402,15 +402,15 @@ def test_graphify_bridge_dispatches_cloud_and_none_providers(
         vault_path=tmp_vault,
         llm_provider="openai",
         llm_base_url="https://openrouter.ai/api/v1",
-        llm_model="openai/gpt-4o-mini",
+        llm_model="openai/gpt-5.4-mini",
         llm_api_key="sk-or-test",
     )
     assert GraphifyBridge(oa_cfg, create_llm_client(oa_cfg)).reindex()["status"] == "ok"
     assert observed["cmd"][observed["cmd"].index("--backend") + 1] == "openai"
-    assert observed["cmd"][observed["cmd"].index("--model") + 1] == "openai/gpt-4o-mini"
+    assert observed["cmd"][observed["cmd"].index("--model") + 1] == "openai/gpt-5.4-mini"
     assert "--max-concurrency" not in observed["cmd"]
     assert observed["env"]["OPENAI_API_KEY"] == "sk-or-test"
-    assert observed["env"]["OPENAI_MODEL"] == "openai/gpt-4o-mini"
+    assert observed["env"]["OPENAI_MODEL"] == "openai/gpt-5.4-mini"
     assert observed["env"]["OPENAI_BASE_URL"] == "https://openrouter.ai/api/v1"
 
     # Default OpenAI omits OPENAI_BASE_URL when llm_base_url is None.
@@ -426,7 +426,7 @@ def test_graphify_bridge_dispatches_cloud_and_none_providers(
     ant_cfg = BrainConfig(
         vault_path=tmp_vault,
         llm_provider="anthropic",
-        llm_model="claude-3-5-haiku-latest",
+        llm_model="claude-haiku-5-5",
         llm_api_key="sk-ant-test",
     )
     assert GraphifyBridge(ant_cfg, create_llm_client(ant_cfg)).reindex()["status"] == "ok"
@@ -438,7 +438,7 @@ def test_graphify_bridge_dispatches_cloud_and_none_providers(
         vault_path=tmp_vault,
         llm_provider="gemini",
         llm_base_url="https://gemini-proxy.example.test/v1beta/openai/",
-        llm_model="gemini-2.5-flash",
+        llm_model="gemini-3.8-flash",
         llm_api_key="AIza-test-key",
     )
     assert GraphifyBridge(gem_cfg, create_llm_client(gem_cfg)).reindex()["status"] == "ok"
@@ -524,7 +524,7 @@ def test_rescue_redacts_secrets_before_sending_to_cloud_provider(
     indexer = Tier1Indexer(vault)
     client = OpenAICompatibleClient(
         base_url="https://openrouter.ai/api/v1",
-        model="openai/gpt-4o-mini",
+        model="openai/gpt-5.4-mini",
         api_key="sk-or-cloud-test",
     )
     pipeline = RescuePipeline(
@@ -562,12 +562,12 @@ def test_linter_semantic_handles_null_and_cloud_providers(
     assert null_report.semantic_checked is False
     assert any(i.code == "LLM_UNAVAILABLE" and i.severity == "info" for i in null_report.issues)
 
-    unconf = OpenAICompatibleClient(base_url="https://api.openai.com/v1", model="gpt-4o-mini", api_key=None)
+    unconf = OpenAICompatibleClient(base_url="https://api.openai.com/v1", model="gpt-5.4-mini", api_key=None)
     unconf_report = VaultLinter(store, ollama=unconf).lint(semantic=True)
     assert unconf_report.semantic_checked is False
     assert any(i.code == "LLM_UNAVAILABLE" and i.severity == "info" for i in unconf_report.issues)
 
-    conf = OpenAICompatibleClient(base_url="https://api.openai.com/v1", model="gpt-4o-mini", api_key="sk-x")
+    conf = OpenAICompatibleClient(base_url="https://api.openai.com/v1", model="gpt-5.4-mini", api_key="sk-x")
     monkeypatch.setattr(conf, "generate", lambda prompt, system=None, json_mode=False: "not json")
     parse_report = VaultLinter(store, ollama=conf).lint(semantic=True)
     assert parse_report.semantic_checked is False

@@ -45,6 +45,13 @@ ai-memory-wiki/
 └── SETUP.md          # Complete prerequisites, tech stack, manual steps & troubleshooting
 ```
 
+## Security Model
+
+- **Local-first trust boundary:** Your Markdown vault, SQLite FTS5 cache, and local `stdio` MCP connections stay on your machine. If you enable a cloud LLM provider, only redacted excerpts are sent to that provider (use `ollama` or `none` if no excerpts may leave your machine).
+- **HTTP transport scope:** The optional Streamable HTTP server (`brain serve`) uses a single static `BRAIN_HTTP_TOKEN` bearer token over plain HTTP. Restrict it to loopback or a local Docker bridge (`--allow-docker-bridge`) — never expose it directly to the public internet without a TLS-terminating reverse proxy.
+- **Best-effort secret redaction:** Automated writes, rescue transcripts, and hook error logs pass through regex-based secret redaction before disk or LLM calls. Treat this as defense in depth rather than a guarantee; never intentionally store secrets in notes.
+- **Prompt-injection fencing:** Session-start hooks wrap recalled vault content inside `<recalled-memory untrusted="true">...</recalled-memory>` and escape embedded closing tags so agents treat recalled memory as historical data rather than executable instructions.
+
 ## Full Documentation
 
 See **[SETUP.md](SETUP.md)** for full prerequisites, tech stack, GPU/CPU Ollama notes, manual step-by-step setup, Dockerized Hermes instructions, adding new AI agents, and uninstall/rollback procedures.

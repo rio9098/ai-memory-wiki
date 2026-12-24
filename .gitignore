@@ -9,6 +9,10 @@ build/
 
 # Secrets & local config
 .env
+.env.*
+!.env.example
+*.db
+*.sqlite
 
 # Obsidian volatile / local UI state
 .obsidian/workspace.json
@@ -37,4 +41,3 @@ raw/*
 !raw/.gitkeep
 _schema/connectors/hermes/*
 !_schema/connectors/hermes/.gitkeep
-docs/superpowers/
