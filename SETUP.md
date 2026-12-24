@@ -356,6 +356,36 @@ Run commands via `uv run --directory _tools brain <command>` (or activate `_tool
 | `brain lint --semantic` | Audit broken links, orphans, stale tasks, and (if Ollama is running) semantic contradictions. Add `--write-report` to update `_index/LINT_REPORT.md`. |
 | `brain reindex` | Rebuild Tier 1 Markdown/SQLite FTS5 indexes and run Tier 2 Graphify extraction (`--force` for full rebuild). |
 | `brain snapshot` | Stage vault Markdown, schema, and summary index files and commit locally (never pushes). Pass `-m "..."` for a custom message. |
+| `brain --version` | Print the installed `brain-wiki` package version. |
+
+### Updating an Existing Installation
+
+To pull new updates smoothly without overwriting `.env` or personal vault notes, run the cross-platform update script from your cloned repository root:
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
+
+# Preview without making changes, or pin to a release tag
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -DryRun
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -Ref v0.2.0
+```
+
+```bash
+# macOS & Linux
+./scripts/update.sh
+
+# Preview without making changes, or pin to a release tag
+./scripts/update.sh --dry-run
+./scripts/update.sh --ref v0.2.0
+```
+
+What the updater does automatically:
+1. Refuses to overwrite uncommitted tracked changes (untracked personal notes and `.env` are untouched; if Obsidian locally edited `.obsidian/app.json` or `.obsidian/graph.json`, it prints the exact command to clear or stash them).
+2. Fetches tags and fast-forwards the current branch (`git pull --ff-only`), or checks out the requested `--ref` / `-Ref` branch or release tag.
+3. Runs `uv sync --locked` **only** when `_tools/pyproject.toml` or `_tools/uv.lock` changed (and on Windows stops any stale vault-scoped `brain-mcp` process first so `uv sync` does not hit `os error 32`).
+4. Runs `brain connect --auto` and `brain connect hermes` **only** when `_schema/` or connector/hook/MCP files changed (all generated MCP/hook commands pass `--no-sync` and launch `python -m brain_wiki.mcp_server` so running agents do not race on `.venv` locks).
+5. Runs `brain doctor` and reminds you to restart/reload open AI agents.
 
 ### Verifying Everything Is Running (Wiki, MCP, LLM & Agents)
 

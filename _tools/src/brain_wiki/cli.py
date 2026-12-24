@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import queue
@@ -31,6 +32,35 @@ app = typer.Typer(
     help="Companion CLI for the lifelong AI memory wiki.",
     no_args_is_help=True,
 )
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("brain-wiki")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0+unknown"
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"brain-wiki {_package_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show the installed brain-wiki version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Companion CLI for the lifelong AI memory wiki."""
 
 _EXPECTED_VAULT_PATHS: tuple[str, ...] = (
     "active",
