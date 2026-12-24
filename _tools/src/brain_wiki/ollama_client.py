@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import httpx
 
 _HEALTH_CHECK_TIMEOUT_S = 2.5
@@ -17,6 +19,7 @@ class OllamaClient:
         keep_alive: str = "5m",
         timeout: float = 60.0,
     ) -> None:
+        self.provider: str = "ollama"
         self.host = host.rstrip("/")
         self.model = model
         self.keep_alive = keep_alive
@@ -90,3 +93,11 @@ class OllamaClient:
             return None
         text = data.get("response")
         return text if isinstance(text, str) else None
+
+    def status_summary(self) -> tuple[Literal["PASS", "WARN"], str]:
+        """Return a secret-free ``(level, detail)`` summary of Ollama readiness."""
+        if self.is_available():
+            if self.model_installed():
+                return ("PASS", f"{self.host} ({self.model} installed)")
+            return ("WARN", f"{self.host} reachable, model {self.model} missing")
+        return ("WARN", f"{self.host} offline (Tier 1 & raw-fallback active)")

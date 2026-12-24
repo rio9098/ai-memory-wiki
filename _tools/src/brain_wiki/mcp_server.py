@@ -17,8 +17,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from brain_wiki.config import BrainConfig
 from brain_wiki.graphify_bridge import GraphifyBridge, HybridSearchEngine
 from brain_wiki.indexer import Tier1Indexer
+from brain_wiki.llm_client import create_llm_client
 from brain_wiki.models import NoteRecord, TaskStatus
-from brain_wiki.ollama_client import OllamaClient
 from brain_wiki.vault import VaultStore
 
 _SERVER_NAME = "ai-memory-wiki"
@@ -158,12 +158,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
     """Build the stateless 8-tool MCP server bound directly to ``config.vault_path``."""
     vault = VaultStore(config.vault_path)
     indexer = Tier1Indexer(vault)
-    ollama = OllamaClient(
-        host=config.ollama_host,
-        model=config.ollama_model,
-        keep_alive=config.ollama_keep_alive,
-    )
-    graphify = GraphifyBridge(config, ollama)
+    llm = create_llm_client(config)
+    graphify = GraphifyBridge(config, llm)
     search_engine = HybridSearchEngine(indexer, graphify)
     dirty_marker = config.vault_path / "_index" / ".cache" / "graphify.dirty"
     lock = threading.RLock()

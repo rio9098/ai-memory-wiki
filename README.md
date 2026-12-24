@@ -4,7 +4,7 @@ A local-first, cross-platform (**Windows, macOS, Linux**) **Obsidian + Graphify 
 
 - **Obsidian Markdown is the memory** (`active/`, `tasks/`, `projects/`, `knowledge/`, immutable `raw/`) — plain files you own for life.
 - **Template Mode by default:** Personal `.md` memory notes and generated indexes are gitignored so this repository stays a clean, reusable setup template for any machine. (To sync personal notes across machines via a **private** Git repo, see [SETUP.md](SETUP.md#5-machine-migration--multi-machine-git-workflow).)
-- **Stateless MCP Librarian + CLI (`_tools/`):** 8-tool MCP server over `stdio` (local agents) and bearer-authenticated Streamable HTTP (Dockerized Hermes), backed by instant SQLite FTS5 + `[[wikilink]]` search, hot-reloaded Graphify semantic graphs, on-demand local Ollama (`keep_alive: "5m"`), read-only session log rescue (`brain rescue`), and wiki linting (`brain lint`).
+- **Stateless MCP Librarian + CLI (`_tools/`):** 8-tool MCP server over `stdio` (local agents) and bearer-authenticated Streamable HTTP (Dockerized Hermes), backed by instant SQLite FTS5 + `[[wikilink]]` search, hot-reloaded Graphify semantic graphs, pluggable LLM providers (local Ollama with `keep_alive: "5m"`, OpenAI/OpenRouter/NVIDIA NIM/Groq/DeepSeek/LM Studio, Anthropic, Gemini, or zero-LLM `none` mode), read-only session log rescue (`brain rescue`), and wiki linting (`brain lint`).
 - **Plug-and-play future agents:** All agent connectors live declaratively in [`_schema/agents.yaml`](_schema/agents.yaml) (~10 lines of YAML, zero Python edits).
 
 ## Quick Setup (Any Machine)
@@ -25,7 +25,7 @@ cd ai-memory-wiki
 ./scripts/setup.sh
 ```
 
-Both scripts support `--dry-run` / `-DryRun`, `--skip-ollama` / `-SkipOllama`, `--skip-connect` / `-SkipConnect`, and `--model <name>` / `-Model <name>`.
+Both scripts support `--provider <ollama|openai|anthropic|gemini|none>` / `-Provider`, `--base-url <url>` / `-BaseUrl`, `--model <name>` / `-Model <name>`, `--skip-ollama` / `-SkipOllama`, `--skip-connect` / `-SkipConnect`, and `--dry-run` / `-DryRun`. See [SETUP.md](SETUP.md#choosing-your-llm-provider-local-ollama-cloud-apis-or-zero-llm) for OpenRouter, OpenAI, NVIDIA NIM, Groq, DeepSeek, LM Studio, Anthropic, Gemini, and zero-LLM `.env` examples.
 
 Then open the `ai-memory-wiki` folder as a vault in **Obsidian** and restart your AI agents so they load the `ai-brain` MCP server and lifecycle hooks.
 

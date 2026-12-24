@@ -31,11 +31,18 @@ def test_setup_docs_and_scripts_exist_with_required_sections_and_flags() -> None
         "Hermes",
         "Troubleshooting",
         "agents.yaml",
+        "Choosing Your LLM Provider",
+        "OpenRouter",
+        "BRAIN_LLM_PROVIDER",
     ):
         assert token in setup_md, f"SETUP.md missing required section/reference: {token}"
 
-    ps1_text = SETUP_PS1.read_text(encoding="utf-8")
+    ps1_bytes = SETUP_PS1.read_bytes()
+    assert not ps1_bytes.startswith(b"\xef\xbb\xbf"), "scripts/setup.ps1 must be UTF-8 without BOM"
+    ps1_text = ps1_bytes.decode("ascii")  # enforces pure ASCII compatibility for PS 5.1
     for token in (
+        "-Provider",
+        "-BaseUrl",
         "-SkipOllama",
         "-SkipConnect",
         "-Model",
@@ -44,17 +51,18 @@ def test_setup_docs_and_scripts_exist_with_required_sections_and_flags() -> None
         "PSScriptRoot",
         "RandomNumberGenerator",
         "UTF8Encoding",
+        "BRAIN_LLM_PROVIDER",
     ):
         assert token in ps1_text, f"scripts/setup.ps1 missing required token: {token}"
     # Param block exposes named switches/parameters without relying on hyphenated names.
-    for param_token in ("$SkipOllama", "$SkipConnect", "$Model", "$DryRun"):
+    for param_token in ("$Provider", "$BaseUrl", "$SkipOllama", "$SkipConnect", "$Model", "$DryRun"):
         assert param_token in ps1_text, f"scripts/setup.ps1 missing parameter: {param_token}"
 
     sh_bytes = SETUP_SH.read_bytes()
     assert b"\r\n" not in sh_bytes, "scripts/setup.sh must use LF line endings only (no CRLF)"
     sh_text = sh_bytes.decode("utf-8")
     assert sh_text.startswith("#!/usr/bin/env bash\n"), "scripts/setup.sh must start with #!/usr/bin/env bash"
-    for token in ("--skip-ollama", "--skip-connect", "--model", "--dry-run"):
+    for token in ("--provider", "--base-url", "--skip-ollama", "--skip-connect", "--model", "--dry-run", "BRAIN_LLM_PROVIDER"):
         assert token in sh_text, f"scripts/setup.sh missing required flag: {token}"
     assert "|| DOCTOR_EXIT=$?" in sh_text, "scripts/setup.sh must preserve brain doctor exit code with || DOCTOR_EXIT=$?"
     assert "if ! uv run --directory \"${TOOLS_DIR}\" brain doctor" not in sh_text, (

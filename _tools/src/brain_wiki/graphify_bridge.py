@@ -17,8 +17,8 @@ from typing import Any
 
 from brain_wiki.config import BrainConfig
 from brain_wiki.indexer import Tier1Indexer
+from brain_wiki.llm_client import LLMClient
 from brain_wiki.models import NoteType, SearchHit
-from brain_wiki.ollama_client import OllamaClient
 
 _CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge", "raw")
 _FOLDER_TO_TYPE: dict[str, NoteType] = {
@@ -147,11 +147,12 @@ class GraphifyBridge:
     def __init__(
         self,
         config: BrainConfig,
-        ollama: OllamaClient,
+        ollama: LLMClient,
         subprocess_timeout: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
     ) -> None:
         self.config = config
         self.ollama = ollama
+        self.llm = ollama
         self.subprocess_timeout = subprocess_timeout
         self.graph_path: Path = config.vault_path / "_index" / "graphify-out" / "graph.json"
         self._dirty_marker: Path = config.vault_path / "_index" / ".cache" / "graphify.dirty"
@@ -214,21 +215,60 @@ class GraphifyBridge:
                 staged_count += 1
         return staged_count
 
+    def _provider(self) -> str:
+        raw = getattr(self.llm, "provider", "ollama")
+        return str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else "ollama"
+
     def _build_subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        host = self.ollama.host.rstrip("/")
-        if host.endswith("/v1"):
-            ollama_host = host[:-3]
-            ollama_base_url = host
-        else:
-            ollama_host = host
-            ollama_base_url = f"{host}/v1"
+        provider = self._provider()
 
-        env["OLLAMA_BASE_URL"] = ollama_base_url
-        env["OLLAMA_HOST"] = ollama_host
-        env["GRAPHIFY_OLLAMA_KEEP_ALIVE"] = self.ollama.keep_alive
-        if not env.get("OLLAMA_API_KEY"):
-            env["OLLAMA_API_KEY"] = "ollama"
+        if provider == "ollama":
+            raw_host = getattr(self.llm, "host", None) or self.config.ollama_host
+            host = str(raw_host).rstrip("/")
+            if host.endswith("/v1"):
+                ollama_host = host[:-3]
+                ollama_base_url = host
+            else:
+                ollama_host = host
+                ollama_base_url = f"{host}/v1"
+
+            keep_alive = getattr(self.llm, "keep_alive", None) or self.config.ollama_keep_alive
+            env["OLLAMA_BASE_URL"] = ollama_base_url
+            env["OLLAMA_HOST"] = ollama_host
+            env["GRAPHIFY_OLLAMA_KEEP_ALIVE"] = str(keep_alive)
+            if not env.get("OLLAMA_API_KEY"):
+                env["OLLAMA_API_KEY"] = "ollama"
+            return env
+
+        if provider == "openai":
+            api_key = getattr(self.llm, "api_key", None) or self.config.llm_api_key
+            if api_key:
+                env["OPENAI_API_KEY"] = str(api_key)
+            if self.llm.model:
+                env["OPENAI_MODEL"] = self.llm.model
+            base_url = getattr(self.llm, "base_url", None) or self.config.llm_base_url
+            if base_url:
+                cleaned_base = str(base_url).rstrip("/")
+                if self.config.llm_base_url or cleaned_base != "https://api.openai.com/v1":
+                    env["OPENAI_BASE_URL"] = cleaned_base
+            return env
+
+        if provider == "anthropic":
+            api_key = getattr(self.llm, "api_key", None) or self.config.llm_api_key
+            if api_key:
+                env["ANTHROPIC_API_KEY"] = str(api_key)
+            if self.config.llm_base_url:
+                env["ANTHROPIC_BASE_URL"] = self.config.llm_base_url.rstrip("/")
+            return env
+
+        if provider == "gemini":
+            api_key = getattr(self.llm, "api_key", None) or self.config.llm_api_key
+            if api_key:
+                env["GEMINI_API_KEY"] = str(api_key)
+                env["GOOGLE_API_KEY"] = str(api_key)
+            return env
+
         return env
 
     def _ensure_loaded(self) -> bool:
@@ -394,10 +434,22 @@ class GraphifyBridge:
 
     def reindex(self, force: bool = False) -> dict[str, object]:
         """Run scoped ``graphify extract`` over only the 5 Markdown content directories."""
-        if not self.ollama.is_available():
+        provider = self._provider()
+        if provider == "none":
             return {
                 "status": "skipped",
-                "reason": "ollama_offline",
+                "reason": "llm_disabled",
+                "graph_path": str(self.graph_path),
+                "nodes": 0,
+                "edges": 0,
+                "returncode": None,
+                "stderr_tail": "",
+            }
+
+        if not self.llm.is_available():
+            return {
+                "status": "skipped",
+                "reason": "ollama_offline" if provider == "ollama" else "llm_unconfigured",
                 "graph_path": str(self.graph_path),
                 "nodes": 0,
                 "edges": 0,
@@ -416,6 +468,24 @@ class GraphifyBridge:
                 "edges": 0,
                 "returncode": None,
                 "stderr_tail": str(exc)[-_STDERR_TAIL_CHARS:],
+            }
+
+        backend_args_map: dict[str, list[str]] = {
+            "ollama": ["--backend", "ollama", "--model", self.llm.model, "--max-concurrency", "1"],
+            "openai": ["--backend", "openai", "--model", self.llm.model],
+            "anthropic": ["--backend", "claude", "--model", self.llm.model],
+            "gemini": ["--backend", "gemini", "--model", self.llm.model],
+        }
+        backend_args = backend_args_map.get(provider)
+        if backend_args is None:
+            return {
+                "status": "error",
+                "reason": "unsupported_provider",
+                "graph_path": str(self.graph_path),
+                "nodes": 0,
+                "edges": 0,
+                "returncode": None,
+                "stderr_tail": f"Unsupported Graphify provider: {provider!r}",
             }
 
         out_dir = self.config.vault_path / "_index"
@@ -449,12 +519,7 @@ class GraphifyBridge:
                 graphify_bin,
                 "extract",
                 str(staging_root),
-                "--backend",
-                "ollama",
-                "--model",
-                self.ollama.model,
-                "--max-concurrency",
-                "1",
+                *backend_args,
                 "--out",
                 str(out_dir),
             ]

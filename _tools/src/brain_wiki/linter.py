@@ -10,8 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from brain_wiki.llm_client import LLMClient
 from brain_wiki.models import NoteRecord
-from brain_wiki.ollama_client import OllamaClient
 from brain_wiki.redaction import redact_secrets
 from brain_wiki.vault import VaultStore, _format_ts, _project_slug
 
@@ -201,7 +201,7 @@ def _render_report(report: LintReport, generated_at: datetime) -> str:
 class VaultLinter:
     """Read-only vault health linter with optional Ollama contradiction auditing."""
 
-    def __init__(self, vault: VaultStore, ollama: OllamaClient | None = None) -> None:
+    def __init__(self, vault: VaultStore, ollama: LLMClient | None = None) -> None:
         self.vault = vault
         self.ollama = ollama
 
@@ -438,7 +438,30 @@ class VaultLinter:
                     severity="info",
                     code="OLLAMA_OFFLINE",
                     path=_LINT_REPORT_REL_PATH,
-                    message="Ollama client is not configured; skipped semantic contradiction check.",
+                    message="LLM client is not configured; skipped semantic contradiction check.",
+                )
+            )
+            return False
+
+        provider = str(getattr(self.ollama, "provider", "ollama"))
+        is_ollama = provider == "ollama"
+        if provider == "none":
+            issues.append(
+                LintIssue(
+                    severity="info",
+                    code="LLM_UNAVAILABLE",
+                    path=_LINT_REPORT_REL_PATH,
+                    message="LLM provider is disabled (BRAIN_LLM_PROVIDER=none); skipped semantic contradiction check.",
+                )
+            )
+            return False
+        if not is_ollama and not self.ollama.is_available():
+            issues.append(
+                LintIssue(
+                    severity="info",
+                    code="LLM_UNAVAILABLE",
+                    path=_LINT_REPORT_REL_PATH,
+                    message=f"LLM provider '{provider}' is unavailable or missing API key; skipped semantic contradiction check.",
                 )
             )
             return False
@@ -481,9 +504,13 @@ class VaultLinter:
                 issues.append(
                     LintIssue(
                         severity="info",
-                        code="OLLAMA_OFFLINE",
+                        code="OLLAMA_OFFLINE" if is_ollama else "LLM_UNAVAILABLE",
                         path=_LINT_REPORT_REL_PATH,
-                        message="Ollama is unavailable; skipped remaining semantic contradiction checks.",
+                        message=(
+                            "Ollama is unavailable; skipped remaining semantic contradiction checks."
+                            if is_ollama
+                            else f"LLM provider '{provider}' is unavailable; skipped remaining semantic contradiction checks."
+                        ),
                     )
                 )
                 return False
@@ -493,7 +520,7 @@ class VaultLinter:
                 issues.append(
                     LintIssue(
                         severity="info",
-                        code="OLLAMA_PARSE_ERROR",
+                        code="OLLAMA_PARSE_ERROR" if is_ollama else "LLM_PARSE_ERROR",
                         path=_LINT_REPORT_REL_PATH,
                         message=f"Could not parse semantic contradiction JSON for project '{slug}'.",
                     )

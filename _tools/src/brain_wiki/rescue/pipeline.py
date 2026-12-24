@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from brain_wiki.indexer import Tier1Indexer
+from brain_wiki.llm_client import LLMClient
 from brain_wiki.models import NoteFrontmatter
-from brain_wiki.ollama_client import OllamaClient
 from brain_wiki.redaction import redact_secrets
 from brain_wiki.rescue.antigravity import AntigravityAdapter
 from brain_wiki.rescue.base import RawSessionExtract, RescueAdapter, trim_turns
@@ -129,7 +129,7 @@ class RescuePipeline:
         self,
         vault: VaultStore,
         indexer: Tier1Indexer,
-        ollama: OllamaClient,
+        ollama: LLMClient,
         adapters: list[RescueAdapter] | None = None,
     ) -> None:
         self.vault = vault
@@ -213,8 +213,9 @@ class RescuePipeline:
         )
         parsed = _parse_synthesis_payload(raw_response)
 
+        provider = str(getattr(self.ollama, "provider", "ollama"))
         if parsed is not None:
-            mode = "ollama"
+            mode = provider
             default_title = f"Rescued {extract.agent} session"
             title, c1 = _clean_str_field(parsed, "title", default_title)
             goal, c2 = _clean_str_field(parsed, "goal", f"Resume interrupted {extract.agent} session.")
@@ -237,8 +238,9 @@ class RescuePipeline:
             goal = f"Resume interrupted {extract.agent} session `{safe_session_id}`."
             tail_turns = redacted_turns[-_RAW_FALLBACK_MAX_TURNS:]
             raw_excerpt = "\n\n".join(tail_turns).rstrip("\n")
+            label = "Ollama" if provider == "ollama" else f"LLM ({provider})"
             current_state = (
-                "Ollama synthesis unavailable; saved redacted raw tail excerpt:\n\n"
+                f"{label} synthesis unavailable; saved redacted raw tail excerpt:\n\n"
                 + _fence_block(raw_excerpt)
             )
             decisions = []

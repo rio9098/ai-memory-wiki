@@ -7,6 +7,14 @@
     directory (the vault root). Compatible with Windows PowerShell 5.1 and
     PowerShell 7+. Never overwrites an existing .env file.
 
+.PARAMETER Provider
+    LLM provider to configure in .env (only when creating .env).
+    One of: ollama, openai, anthropic, gemini, none. Defaults to "ollama".
+
+.PARAMETER BaseUrl
+    Optional custom API base URL (e.g. OpenRouter, NVIDIA NIM, Groq, DeepSeek,
+    LM Studio, or vLLM) written to BRAIN_LLM_BASE_URL when creating .env.
+
 .PARAMETER SkipOllama
     Skip installing Ollama and pulling the target model.
 
@@ -14,8 +22,10 @@
     Skip running `brain connect --auto` and `brain connect hermes`.
 
 .PARAMETER Model
-    Ollama model name to configure in .env (only when creating .env) and pull.
-    Defaults to "qwen3:8b".
+    Model name to configure in .env (only when creating .env) and pull when
+    using Ollama. Defaults per provider (ollama: "qwen3:8b", openai:
+    "gpt-4o-mini", anthropic: "claude-3-5-haiku-latest", gemini:
+    "gemini-2.5-flash", none: "").
 
 .PARAMETER DryRun
     Preview planned actions with zero mutations to the system or .env.
@@ -27,18 +37,38 @@
     .\scripts\setup.ps1 -DryRun
 
 .EXAMPLE
+    .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-4o-mini
+
+.EXAMPLE
+    .\scripts\setup.ps1 -Provider none -SkipConnect
+
+.EXAMPLE
     .\scripts\setup.ps1 -SkipOllama -SkipConnect -Model qwen3:4b
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("ollama", "openai", "anthropic", "gemini", "none")]
+    [string]$Provider = "ollama",
+    [string]$BaseUrl = "",
     [switch]$SkipOllama,
     [switch]$SkipConnect,
-    [string]$Model = "qwen3:8b",
+    [string]$Model = "",
     [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$EffectiveModel = $Model
+if (-not $EffectiveModel) {
+    switch ($Provider) {
+        "ollama"    { $EffectiveModel = "qwen3:8b" }
+        "openai"    { $EffectiveModel = "gpt-4o-mini" }
+        "anthropic" { $EffectiveModel = "claude-3-5-haiku-latest" }
+        "gemini"    { $EffectiveModel = "gemini-2.5-flash" }
+        "none"      { $EffectiveModel = "" }
+    }
+}
 
 $VaultRoot = Split-Path -Parent $PSScriptRoot
 $ToolsDir = Join-Path $VaultRoot "_tools"
@@ -169,7 +199,20 @@ Write-Step "Step 3/7: Checking .env configuration"
 if (Test-Path -LiteralPath $EnvFile) {
     Write-Host ".env already exists at $EnvFile (leaving untouched)."
 } elseif ($DryRun) {
-    Write-Host "[dry-run] Would copy $EnvExample to $EnvFile, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_OLLAMA_MODEL=$Model, and write UTF-8 without BOM."
+    $modelNote = ""
+    if ($Provider -eq "ollama") {
+        $modelNote = ", set BRAIN_OLLAMA_MODEL=$EffectiveModel"
+    } elseif ($EffectiveModel) {
+        $modelNote = ", set BRAIN_LLM_MODEL=$EffectiveModel"
+    }
+    $baseNote = ""
+    if ($BaseUrl) {
+        $baseNote = ", set BRAIN_LLM_BASE_URL=$BaseUrl"
+    }
+    Write-Host "[dry-run] Would copy $EnvExample to $EnvFile, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_LLM_PROVIDER=$Provider$modelNote$baseNote, and write UTF-8 without BOM."
+    if ($Provider -in @("openai", "anthropic", "gemini")) {
+        Write-Host "[dry-run] Reminder: add BRAIN_LLM_API_KEY to $EnvFile (or export the provider API key env var) after setup."
+    }
 } else {
     if (-not (Test-Path -LiteralPath $EnvExample)) {
         throw "Template file not found: $EnvExample"
@@ -177,22 +220,43 @@ if (Test-Path -LiteralPath $EnvFile) {
     $rawLines = [System.IO.File]::ReadAllText($EnvExample, $Utf8NoBom) -split "\r?\n"
     $token = New-HexSecret -ByteLength 32
     $tokenSet = $false
-    $modelSet = $false
+    $providerSet = $false
+    $ollamaModelSet = $false
+    $llmModelSet = $false
+    $llmBaseSet = $false
     $outLines = New-Object System.Collections.Generic.List[string]
 
     foreach ($line in $rawLines) {
         if ($line -match "^BRAIN_HTTP_TOKEN=") {
             $outLines.Add("BRAIN_HTTP_TOKEN=$token")
             $tokenSet = $true
-        } elseif ($line -match "^BRAIN_OLLAMA_MODEL=") {
-            $outLines.Add("BRAIN_OLLAMA_MODEL=$Model")
-            $modelSet = $true
+        } elseif ($line -match "^BRAIN_LLM_PROVIDER=") {
+            $outLines.Add("BRAIN_LLM_PROVIDER=$Provider")
+            $providerSet = $true
+        } elseif (($Provider -eq "ollama") -and ($line -match "^BRAIN_OLLAMA_MODEL=")) {
+            $outLines.Add("BRAIN_OLLAMA_MODEL=$EffectiveModel")
+            $ollamaModelSet = $true
+        } elseif (($Provider -ne "ollama") -and $EffectiveModel -and ($line -match "^(#\s*)?BRAIN_LLM_MODEL=")) {
+            $outLines.Add("BRAIN_LLM_MODEL=$EffectiveModel")
+            $llmModelSet = $true
+        } elseif (($Provider -ne "ollama") -and $BaseUrl -and ($line -match "^(#\s*)?BRAIN_LLM_BASE_URL=")) {
+            $outLines.Add("BRAIN_LLM_BASE_URL=$BaseUrl")
+            $llmBaseSet = $true
         } else {
             $outLines.Add($line)
         }
     }
-    if (-not $modelSet) {
-        $outLines.Add("BRAIN_OLLAMA_MODEL=$Model")
+    if (-not $providerSet) {
+        $outLines.Add("BRAIN_LLM_PROVIDER=$Provider")
+    }
+    if (($Provider -eq "ollama") -and (-not $ollamaModelSet)) {
+        $outLines.Add("BRAIN_OLLAMA_MODEL=$EffectiveModel")
+    }
+    if (($Provider -ne "ollama") -and $EffectiveModel -and (-not $llmModelSet)) {
+        $outLines.Add("BRAIN_LLM_MODEL=$EffectiveModel")
+    }
+    if (($Provider -ne "ollama") -and $BaseUrl -and (-not $llmBaseSet)) {
+        $outLines.Add("BRAIN_LLM_BASE_URL=$BaseUrl")
     }
     if (-not $tokenSet) {
         $outLines.Add("BRAIN_HTTP_TOKEN=$token")
@@ -200,12 +264,20 @@ if (Test-Path -LiteralPath $EnvFile) {
 
     $content = ($outLines -join "`n").TrimEnd("`n") + "`n"
     [System.IO.File]::WriteAllText($EnvFile, $content, $Utf8NoBom)
-    Write-Host "Created $EnvFile (UTF-8 without BOM, BRAIN_HTTP_TOKEN generated, BRAIN_OLLAMA_MODEL=$Model)."
+    Write-Host "Created $EnvFile (UTF-8 without BOM, BRAIN_HTTP_TOKEN generated, BRAIN_LLM_PROVIDER=$Provider)."
+    if ($Provider -in @("openai", "anthropic", "gemini")) {
+        Write-Host "Reminder: add BRAIN_LLM_API_KEY to $EnvFile (or export the provider's API key env var) for cloud LLM calls." -ForegroundColor Yellow
+    }
 }
 
-# Step 4: Install Ollama and pull model (unless skipped)
-Write-Step "Step 4/7: Configuring Ollama (model: $Model)"
-if ($SkipOllama) {
+# Step 4: Install Ollama and pull model (only for provider=ollama unless skipped)
+Write-Step "Step 4/7: Configuring LLM provider ($Provider)"
+if ($Provider -ne "ollama") {
+    Write-Host "Skipping Ollama setup (provider is '$Provider')."
+    if ($Provider -eq "none") {
+        Write-Host "Zero-LLM mode enabled: Tier 1 SQLite FTS5 & raw rescue fallback active."
+    }
+} elseif ($SkipOllama) {
     Write-Host "Skipping Ollama setup (-SkipOllama specified). Tier 1 FTS5 fallback remains active."
 } else {
     $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
@@ -213,7 +285,7 @@ if ($SkipOllama) {
         if ($DryRun) {
             Write-Host "[dry-run] Would run: winget install --id=Ollama.Ollama -e --source winget --accept-source-agreements --accept-package-agreements"
         } elseif (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Write-WarnNote "ollama is not installed and winget is unavailable. Install Ollama from https://ollama.com/download/windows and run: ollama pull $Model"
+            Write-WarnNote "ollama is not installed and winget is unavailable. Install Ollama from https://ollama.com/download/windows and run: ollama pull $EffectiveModel"
         } else {
             Write-Host "Installing Ollama via winget (--source winget)..."
             & winget install --id=Ollama.Ollama -e --source winget --accept-source-agreements --accept-package-agreements
@@ -227,15 +299,15 @@ if ($SkipOllama) {
     }
 
     if ($DryRun) {
-        Write-Host "[dry-run] Would run: ollama pull $Model"
+        Write-Host "[dry-run] Would run: ollama pull $EffectiveModel"
     } elseif ($ollamaCmd) {
-        Write-Host "Pulling Ollama model '$Model'..."
-        & ollama pull $Model
+        Write-Host "Pulling Ollama model '$EffectiveModel'..."
+        & ollama pull $EffectiveModel
         if ($LASTEXITCODE -ne 0) {
-            Write-WarnNote "Could not pull '$Model' (exit code $LASTEXITCODE). Make sure the Ollama app or 'ollama serve' is running, then run: ollama pull $Model"
+            Write-WarnNote "Could not pull '$EffectiveModel' (exit code $LASTEXITCODE). Make sure the Ollama app or 'ollama serve' is running, then run: ollama pull $EffectiveModel"
         }
     } else {
-        Write-WarnNote "Ollama command not found on PATH yet. Start Ollama after restarting your terminal and run: ollama pull $Model"
+        Write-WarnNote "Ollama command not found on PATH yet. Start Ollama after restarting your terminal and run: ollama pull $EffectiveModel"
     }
 }
 

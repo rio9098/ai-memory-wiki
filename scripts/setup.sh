@@ -15,16 +15,22 @@ VENV_DIR="${TOOLS_DIR}/.venv"
 SKIP_OLLAMA=0
 SKIP_CONNECT=0
 DRY_RUN=0
-MODEL="qwen3:8b"
+PROVIDER="ollama"
+BASE_URL=""
+MODEL=""
 
 usage() {
     cat <<'EOF'
 Usage: ./scripts/setup.sh [options]
 
 Options:
+  --provider <name>  LLM provider: ollama | openai | anthropic | gemini | none (default: ollama).
+  --base-url <url>   Optional custom API base URL written to BRAIN_LLM_BASE_URL when creating .env.
   --skip-ollama      Skip installing Ollama and pulling the target model.
   --skip-connect     Skip running `brain connect --auto` and `brain connect hermes`.
-  --model <name>     Ollama model to configure in .env (when creating .env) and pull (default: qwen3:8b).
+  --model <name>     Model to configure in .env (when creating .env) and pull for Ollama
+                     (defaults: ollama=qwen3:8b, openai=gpt-4o-mini,
+                     anthropic=claude-3-5-haiku-latest, gemini=gemini-2.5-flash, none="").
   --dry-run          Preview planned actions with zero mutations to the system or .env.
   -h, --help         Show this help message and exit.
 EOF
@@ -32,6 +38,38 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --provider)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: --provider requires a value (ollama|openai|anthropic|gemini|none)." >&2
+                exit 2
+            fi
+            PROVIDER="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift 2
+            ;;
+        --provider=*)
+            PROVIDER="$(printf '%s' "${1#*=}" | tr '[:upper:]' '[:lower:]')"
+            if [[ -z "${PROVIDER}" ]]; then
+                echo "Error: --provider requires a value (ollama|openai|anthropic|gemini|none)." >&2
+                exit 2
+            fi
+            shift
+            ;;
+        --base-url)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: --base-url requires a non-empty URL." >&2
+                exit 2
+            fi
+            BASE_URL="$2"
+            shift 2
+            ;;
+        --base-url=*)
+            BASE_URL="${1#*=}"
+            if [[ -z "${BASE_URL}" ]]; then
+                echo "Error: --base-url requires a non-empty URL." >&2
+                exit 2
+            fi
+            shift
+            ;;
         --skip-ollama)
             SKIP_OLLAMA=1
             shift
@@ -71,6 +109,25 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "${PROVIDER}" in
+    ollama|openai|anthropic|gemini|none)
+        ;;
+    *)
+        echo "Error: Unknown --provider '${PROVIDER}'. Expected one of: ollama, openai, anthropic, gemini, none." >&2
+        exit 2
+        ;;
+esac
+
+if [[ -z "${MODEL}" ]]; then
+    case "${PROVIDER}" in
+        ollama)    MODEL="qwen3:8b" ;;
+        openai)    MODEL="gpt-4o-mini" ;;
+        anthropic) MODEL="claude-3-5-haiku-latest" ;;
+        gemini)    MODEL="gemini-2.5-flash" ;;
+        none)      MODEL="" ;;
+    esac
+fi
 
 log_step() {
     printf '\n==> %s\n' "$1"
@@ -115,32 +172,56 @@ write_env_file() {
     BRAIN_SETUP_EXAMPLE="${ENV_EXAMPLE}" \
     BRAIN_SETUP_TARGET="${ENV_FILE}" \
     BRAIN_SETUP_TOKEN="${token}" \
+    BRAIN_SETUP_PROVIDER="${PROVIDER}" \
+    BRAIN_SETUP_BASE_URL="${BASE_URL}" \
     BRAIN_SETUP_MODEL="${MODEL}" \
     "${py_bin}" - <<'PY'
 import os
+import re
 from pathlib import Path
 
 example_path = Path(os.environ["BRAIN_SETUP_EXAMPLE"])
 target_path = Path(os.environ["BRAIN_SETUP_TARGET"])
 token = os.environ["BRAIN_SETUP_TOKEN"].strip()
-model = os.environ["BRAIN_SETUP_MODEL"]
+provider = os.environ["BRAIN_SETUP_PROVIDER"].strip().lower()
+base_url = os.environ["BRAIN_SETUP_BASE_URL"].strip()
+model = os.environ["BRAIN_SETUP_MODEL"].strip()
 
-lines = example_path.read_text(encoding="utf-8").splitlines()
+lines = example_path.read_text(encoding="utf-8-sig").splitlines()
 out = []
 token_set = False
-model_set = False
+provider_set = False
+ollama_model_set = False
+llm_model_set = False
+llm_base_set = False
+
 for line in lines:
     if line.startswith("BRAIN_HTTP_TOKEN="):
         out.append(f"BRAIN_HTTP_TOKEN={token}")
         token_set = True
-    elif line.startswith("BRAIN_OLLAMA_MODEL="):
+    elif line.startswith("BRAIN_LLM_PROVIDER="):
+        out.append(f"BRAIN_LLM_PROVIDER={provider}")
+        provider_set = True
+    elif provider == "ollama" and line.startswith("BRAIN_OLLAMA_MODEL="):
         out.append(f"BRAIN_OLLAMA_MODEL={model}")
-        model_set = True
+        ollama_model_set = True
+    elif provider != "ollama" and model and re.match(r"^(#\s*)?BRAIN_LLM_MODEL=", line):
+        out.append(f"BRAIN_LLM_MODEL={model}")
+        llm_model_set = True
+    elif provider != "ollama" and base_url and re.match(r"^(#\s*)?BRAIN_LLM_BASE_URL=", line):
+        out.append(f"BRAIN_LLM_BASE_URL={base_url}")
+        llm_base_set = True
     else:
         out.append(line)
 
-if not model_set:
+if not provider_set:
+    out.append(f"BRAIN_LLM_PROVIDER={provider}")
+if provider == "ollama" and not ollama_model_set:
     out.append(f"BRAIN_OLLAMA_MODEL={model}")
+if provider != "ollama" and model and not llm_model_set:
+    out.append(f"BRAIN_LLM_MODEL={model}")
+if provider != "ollama" and base_url and not llm_base_set:
+    out.append(f"BRAIN_LLM_BASE_URL={base_url}")
 if not token_set:
     out.append(f"BRAIN_HTTP_TOKEN={token}")
 
@@ -199,19 +280,40 @@ log_step "Step 3/7: Checking .env configuration"
 if [[ -f "${ENV_FILE}" ]]; then
     echo ".env already exists at ${ENV_FILE} (leaving untouched)."
 elif [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] Would copy ${ENV_EXAMPLE} to ${ENV_FILE}, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_OLLAMA_MODEL=${MODEL}, and write UTF-8 without BOM."
+    model_note=""
+    if [[ "${PROVIDER}" == "ollama" ]]; then
+        model_note=", set BRAIN_OLLAMA_MODEL=${MODEL}"
+    elif [[ -n "${MODEL}" ]]; then
+        model_note=", set BRAIN_LLM_MODEL=${MODEL}"
+    fi
+    base_note=""
+    if [[ -n "${BASE_URL}" ]]; then
+        base_note=", set BRAIN_LLM_BASE_URL=${BASE_URL}"
+    fi
+    echo "[dry-run] Would copy ${ENV_EXAMPLE} to ${ENV_FILE}, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_LLM_PROVIDER=${PROVIDER}${model_note}${base_note}, and write UTF-8 without BOM."
+    if [[ "${PROVIDER}" == "openai" || "${PROVIDER}" == "anthropic" || "${PROVIDER}" == "gemini" ]]; then
+        echo "[dry-run] Reminder: add BRAIN_LLM_API_KEY to ${ENV_FILE} (or export the provider API key env var) after setup."
+    fi
 else
     if [[ ! -f "${ENV_EXAMPLE}" ]]; then
         echo "Error: Template file not found: ${ENV_EXAMPLE}" >&2
         exit 1
     fi
     write_env_file
-    echo "Created ${ENV_FILE} (UTF-8 without BOM, BRAIN_HTTP_TOKEN generated, BRAIN_OLLAMA_MODEL=${MODEL})."
+    echo "Created ${ENV_FILE} (UTF-8 without BOM, BRAIN_HTTP_TOKEN generated, BRAIN_LLM_PROVIDER=${PROVIDER})."
+    if [[ "${PROVIDER}" == "openai" || "${PROVIDER}" == "anthropic" || "${PROVIDER}" == "gemini" ]]; then
+        echo "Reminder: add BRAIN_LLM_API_KEY to ${ENV_FILE} (or export the provider's API key env var) for cloud LLM calls."
+    fi
 fi
 
-# Step 4: Install Ollama and pull model (unless skipped)
-log_step "Step 4/7: Configuring Ollama (model: ${MODEL})"
-if [[ "${SKIP_OLLAMA}" -eq 1 ]]; then
+# Step 4: Install Ollama and pull model (only for provider=ollama unless skipped)
+log_step "Step 4/7: Configuring LLM provider (${PROVIDER})"
+if [[ "${PROVIDER}" != "ollama" ]]; then
+    echo "Skipping Ollama setup (provider is '${PROVIDER}')."
+    if [[ "${PROVIDER}" == "none" ]]; then
+        echo "Zero-LLM mode enabled: Tier 1 SQLite FTS5 & raw rescue fallback active."
+    fi
+elif [[ "${SKIP_OLLAMA}" -eq 1 ]]; then
     echo "Skipping Ollama setup (--skip-ollama specified). Tier 1 FTS5 fallback remains active."
 else
     os_name="$(uname -s)"

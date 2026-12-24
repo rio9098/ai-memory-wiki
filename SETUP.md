@@ -13,7 +13,7 @@ This guide covers setting up, migrating, and maintaining `ai-memory-wiki` on **W
 | Runtime & Packaging | **Python 3.12+** managed by **`uv`** | Reproducible per-machine virtual environment (`_tools/.venv/`) |
 | MCP Server & CLI | **`mcp`**, **`typer`**, **`pydantic`**, **`pyyaml`**, **`httpx`** | Unified 8-tool MCP server (`stdio` and authenticated Streamable HTTP) + `brain` CLI |
 | Tier 1 Index | **Markdown indexes + SQLite FTS5** | Fast, zero-dependency search (`_index/ACTIVE.md`, `_index/.cache/`) even when Ollama is offline |
-| Tier 2 Knowledge Graph | **`graphifyy`** + local **Ollama** | Optional semantic extraction, contradiction auditing, and session rescue summaries |
+| Tier 2 Knowledge Graph | **`graphifyy`** + pluggable LLM | Optional semantic extraction, contradiction auditing, and session rescue summaries via local **Ollama**, cloud APIs (**OpenAI-compatible / Anthropic / Gemini**), or **`none`** |
 
 ---
 
@@ -28,14 +28,108 @@ This guide covers setting up, migrating, and maintaining `ai-memory-wiki` on **W
 
 ### Optional: Local LLM / Hardware Notes
 
-Ollama is optional — if Ollama is skipped, offline, or the model is not pulled yet, `brain` seamlessly runs in **Tier 1 FTS5 + raw rescue fallback mode**.
+Ollama is optional — you can use **local Ollama**, **any cloud LLM provider** (`openai`/OpenRouter/NVIDIA NIM/Groq/DeepSeek/LM Studio, `anthropic`, `gemini`), or **`none`** (zero-LLM Tier 1 FTS5 + raw rescue fallback mode).
 
 | Platform / GPU | Ollama Acceleration Backend | Notes |
 | --- | --- | --- |
 | **Windows / Linux (AMD GPU)** | ROCm or Vulkan | Supported automatically by current Ollama releases; verify GPU offload with `ollama ps`. |
 | **Windows / Linux (NVIDIA GPU)** | CUDA | Ensure up-to-date NVIDIA drivers are installed. |
 | **macOS (Apple Silicon)** | Metal | Uses unified memory automatically; install via Homebrew or the official macOS app. |
-| **CPU-only / No GPU** | CPU fallback or skip | Use a smaller model (e.g., `-Model qwen3:4b` / `--model qwen3:4b`) or pass `-SkipOllama` / `--skip-ollama`. |
+| **CPU-only / No GPU** | Cloud API, smaller model, or `none` | Use `-Provider openai` (e.g. OpenRouter), `-Provider gemini`, `-Provider anthropic`, `-Model qwen3:4b`, or `-Provider none`. |
+
+### Choosing Your LLM Provider (Local Ollama, Cloud APIs, or Zero-LLM)
+
+All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zero extra packages** regardless of provider. Secrets detected in transcripts and notes are redacted locally **before** any prompt leaves Python (still, choose `ollama` or `none` if no redacted excerpts may leave your machine).
+
+| Provider (`BRAIN_LLM_PROVIDER`) | Works With | Standard Env Key Fallbacks | Notes |
+| --- | --- | --- | --- |
+| `ollama` (default) | Local Ollama (`http://127.0.0.1:11434`) | none | Keeps `keep_alive: "5m"`; best for fully offline local GPU/CPU use. |
+| `openai` | OpenAI, OpenRouter, NVIDIA NIM, Groq, DeepSeek, Gemini OpenAI-compat, LM Studio, vLLM, llama.cpp | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | Zero extra packages for both `brain` **and** Tier 2 Graphify (`openai` SDK is already bundled with `graphifyy[ollama]`). |
+| `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | Pure `httpx` works out of the box for rescue/lint. Graphify native `--backend claude` requires `anthropic` installed (or use OpenRouter via `openai`). |
+| `gemini` | Google Gemini REST API (`x-goog-api-key` header) | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Pure `httpx` works out of the box for rescue/lint. Graphify native `--backend gemini` requires `google-genai` installed (or point `openai` at Gemini's OpenAI-compatible endpoint). |
+| `none` | Zero-LLM mode | none | Instant Tier 1 SQLite FTS5 search & raw redacted rescue fallback; `brain doctor` reports `[PASS]` and `brain reindex` skips Graphify cleanly. |
+
+Copy-paste `.env` examples (choose one):
+
+```env
+# Local Ollama (default)
+BRAIN_LLM_PROVIDER=ollama
+OLLAMA_HOST=http://127.0.0.1:11434
+BRAIN_OLLAMA_MODEL=qwen3:8b
+BRAIN_OLLAMA_KEEP_ALIVE=5m
+```
+
+```env
+# OpenAI
+BRAIN_LLM_PROVIDER=openai
+BRAIN_LLM_MODEL=gpt-4o-mini
+BRAIN_LLM_API_KEY=sk-...
+```
+
+```env
+# OpenRouter (free & paid models via OpenAI-compatible API)
+BRAIN_LLM_PROVIDER=openai
+BRAIN_LLM_BASE_URL=https://openrouter.ai/api/v1
+BRAIN_LLM_MODEL=openai/gpt-4o-mini
+BRAIN_LLM_API_KEY=sk-or-...
+```
+
+```env
+# NVIDIA NIM / Groq / DeepSeek (swap base URL, model, and key)
+BRAIN_LLM_PROVIDER=openai
+BRAIN_LLM_BASE_URL=https://integrate.api.nvidia.com/v1
+BRAIN_LLM_MODEL=meta/llama-3.3-70b-instruct
+BRAIN_LLM_API_KEY=nvapi-...
+# Groq:     https://api.groq.com/openai/v1
+# DeepSeek: https://api.deepseek.com/v1
+```
+
+```env
+# LM Studio / vLLM / llama.cpp (local OpenAI-compatible, no key required)
+BRAIN_LLM_PROVIDER=openai
+BRAIN_LLM_BASE_URL=http://127.0.0.1:1234/v1
+BRAIN_LLM_MODEL=your-loaded-model
+```
+
+```env
+# Anthropic (native Messages API)
+BRAIN_LLM_PROVIDER=anthropic
+BRAIN_LLM_MODEL=claude-3-5-haiku-latest
+BRAIN_LLM_API_KEY=sk-ant-...
+```
+
+```env
+# Google Gemini (native generateContent API; key sent via header)
+BRAIN_LLM_PROVIDER=gemini
+BRAIN_LLM_MODEL=gemini-2.5-flash
+BRAIN_LLM_API_KEY=AIza...
+```
+
+```env
+# Zero-LLM mode (Tier 1 FTS5 + raw rescue fallback only)
+BRAIN_LLM_PROVIDER=none
+```
+
+Bootstrap script examples (automatically skips Ollama install/pull when provider is not `ollama`):
+
+```powershell
+# Windows: OpenRouter
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider openai -BaseUrl https://openrouter.ai/api/v1 -Model openai/gpt-4o-mini
+
+# Windows: Zero-LLM mode
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Provider none
+```
+
+```bash
+# macOS / Linux: Anthropic
+./scripts/setup.sh --provider anthropic --model claude-3-5-haiku-latest
+
+# macOS / Linux: Google Gemini
+./scripts/setup.sh --provider gemini --model gemini-2.5-flash
+
+# macOS / Linux: Zero-LLM mode
+./scripts/setup.sh --provider none
+```
 
 ### Optional: Docker
 
@@ -91,9 +185,11 @@ chmod +x ./scripts/setup.sh
 
 | Windows (`setup.ps1`) | macOS / Linux (`setup.sh`) | Behavior |
 | --- | --- | --- |
+| `-Provider <name>` | `--provider <name>` | LLM provider written to `BRAIN_LLM_PROVIDER`: `ollama`, `openai`, `anthropic`, `gemini`, or `none` (default: `ollama`). Automatically skips Ollama when not `ollama`. |
+| `-BaseUrl <url>` | `--base-url <url>` | Optional custom API base URL written to `BRAIN_LLM_BASE_URL` when creating `.env` (for OpenRouter, NVIDIA NIM, Groq, DeepSeek, LM Studio, vLLM, etc.). |
 | `-SkipOllama` | `--skip-ollama` | Skip Ollama installation and `ollama pull`. |
 | `-SkipConnect` | `--skip-connect` | Skip `brain connect --auto` and `brain connect hermes`. |
-| `-Model <name>` | `--model <name>` | Target Ollama model written to `BRAIN_OLLAMA_MODEL` when creating `.env` (default: `qwen3:8b`). |
+| `-Model <name>` | `--model <name>` | Target model written to `BRAIN_OLLAMA_MODEL` (for `ollama`) or `BRAIN_LLM_MODEL` (for cloud providers) when creating `.env`. Defaults per provider (`qwen3:8b`, `gpt-4o-mini`, `claude-3-5-haiku-latest`, `gemini-2.5-flash`). |
 | `-DryRun` | `--dry-run` | Print planned actions (and run connector `--dry-run` previews if available) with zero mutations. |
 | `Get-Help .\scripts\setup.ps1` | `-h` / `--help` | Show usage and flags. |
 

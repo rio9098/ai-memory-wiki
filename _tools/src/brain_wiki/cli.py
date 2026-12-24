@@ -22,7 +22,7 @@ from brain_wiki.graphify_bridge import GraphifyBridge
 from brain_wiki.hooks import HookEvent, handle_hook
 from brain_wiki.indexer import Tier1Indexer
 from brain_wiki.linter import VaultLinter
-from brain_wiki.ollama_client import OllamaClient
+from brain_wiki.llm_client import LLMClient, create_llm_client
 from brain_wiki.rescue import RescuePipeline, default_adapters
 from brain_wiki.vault import VaultStore
 
@@ -81,12 +81,8 @@ def _load_config(vault: Path | None = None) -> BrainConfig:
     return BrainConfig.from_env(vault_override=vault)
 
 
-def _build_ollama(config: BrainConfig) -> OllamaClient:
-    return OllamaClient(
-        host=config.ollama_host,
-        model=config.ollama_model,
-        keep_alive=config.ollama_keep_alive,
-    )
+def _build_llm(config: BrainConfig) -> LLMClient:
+    return create_llm_client(config)
 
 
 def _format_mtime(path: Path) -> str:
@@ -243,10 +239,10 @@ def _print_connector_actions(result: dict[str, object]) -> None:
 def status(
     vault: Annotated[Optional[Path], typer.Option("--vault", help="Override vault root path.")] = None,
 ) -> None:
-    """Show active tasks, Ollama status, Graphify index, and connected agents."""
+    """Show active tasks, LLM provider status, Graphify index, and connected agents."""
     config = _load_config(vault)
     store = VaultStore(config.vault_path)
-    ollama = _build_ollama(config)
+    llm = _build_llm(config)
     connectors = AgentConnectorManager(config)
 
     typer.echo(f"Vault: {config.vault_path}")
@@ -259,15 +255,19 @@ def status(
         fm = note.frontmatter
         typer.echo(f"  - [{fm.status}] {fm.id} — {fm.title}")
 
-    ollama_up = ollama.is_available()
-    model_ok = ollama.model_installed() if ollama_up else False
-    if ollama_up and model_ok:
-        ollama_state = f"reachable ({config.ollama_model} installed, keep_alive={config.ollama_keep_alive})"
-    elif ollama_up:
-        ollama_state = f"reachable ({config.ollama_model} missing)"
+    if config.llm_provider == "ollama":
+        ollama_up = llm.is_available()
+        model_ok = llm.model_installed() if ollama_up else False
+        if ollama_up and model_ok:
+            ollama_state = f"reachable ({llm.model} installed, keep_alive={config.ollama_keep_alive})"
+        elif ollama_up:
+            ollama_state = f"reachable ({llm.model} missing)"
+        else:
+            ollama_state = f"offline (fallback mode active; host={config.ollama_host})"
+        typer.echo(f"\nOllama: {ollama_state}")
     else:
-        ollama_state = f"offline (fallback mode active; host={config.ollama_host})"
-    typer.echo(f"\nOllama: {ollama_state}")
+        _, llm_detail = llm.status_summary()
+        typer.echo(f"\nLLM ({llm.provider}): {llm_detail}")
 
     graph_path = config.vault_path / "_index" / "graphify-out" / "graph.json"
     dirty_marker = config.vault_path / "_index" / ".cache" / "graphify.dirty"
@@ -325,14 +325,10 @@ def doctor(
     else:
         _emit("WARN", "dotenv", f"{env_path} not found (defaults active; HTTP auth disabled)")
 
-    ollama = _build_ollama(config)
-    if ollama.is_available():
-        if ollama.model_installed():
-            _emit("PASS", "ollama", f"{config.ollama_host} ({config.ollama_model} installed)")
-        else:
-            _emit("WARN", "ollama", f"{config.ollama_host} reachable, model {config.ollama_model} missing")
-    else:
-        _emit("WARN", "ollama", f"{config.ollama_host} offline (Tier 1 & raw-fallback active)")
+    llm = _build_llm(config)
+    llm_level, llm_detail = llm.status_summary()
+    llm_label = "ollama" if llm.provider == "ollama" else "llm"
+    _emit(llm_level, llm_label, llm_detail)
 
     graph_path = config.vault_path / "_index" / "graphify-out" / "graph.json"
     if graph_path.is_file():
@@ -347,7 +343,7 @@ def doctor(
         except (ValueError, OSError) as exc:
             _emit("WARN", "graphify", f"graph.json unreadable: {exc}")
     else:
-        _emit("WARN", "graphify", "not built yet (run `brain reindex` when Ollama is running)")
+        _emit("WARN", "graphify", "not built yet (run `brain reindex` when your LLM provider is ready)")
 
     try:
         statuses = AgentConnectorManager(config).status()
@@ -381,8 +377,8 @@ def rescue(
     config = _load_config(vault)
     store = VaultStore(config.vault_path)
     indexer = Tier1Indexer(store)
-    ollama = _build_ollama(config)
-    pipeline = RescuePipeline(store, indexer, ollama, default_adapters())
+    llm = _build_llm(config)
+    pipeline = RescuePipeline(store, indexer, llm, default_adapters())
     try:
         result = pipeline.rescue(
             agent=agent,
@@ -411,7 +407,7 @@ def rescue(
 @app.command()
 def lint(
     semantic: Annotated[
-        bool, typer.Option("--semantic", help="Run optional Ollama contradiction audit.")
+        bool, typer.Option("--semantic", help="Run optional LLM contradiction audit.")
     ] = False,
     stale_days: Annotated[
         int, typer.Option("--stale-days", help="Days before an active task is flagged stale.")
@@ -424,8 +420,8 @@ def lint(
     """Audit the vault for broken links, orphans, stale tasks, and optional contradictions."""
     config = _load_config(vault)
     store = VaultStore(config.vault_path)
-    ollama = _build_ollama(config) if semantic else None
-    report = VaultLinter(store, ollama=ollama).lint(
+    llm = _build_llm(config) if semantic else None
+    report = VaultLinter(store, ollama=llm).lint(
         stale_days=stale_days,
         semantic=semantic,
         write_report=write_report,
@@ -478,8 +474,8 @@ def reindex(
     note_count = indexer.sync_cache()
     typer.echo(f"Tier 1 index rebuilt ({note_count} notes).")
 
-    ollama = _build_ollama(config)
-    result = GraphifyBridge(config, ollama).reindex(force=force)
+    llm = _build_llm(config)
+    result = GraphifyBridge(config, llm).reindex(force=force)
     status_val = result.get("status")
     if status_val == "ok":
         typer.echo(f"Tier 2 Graphify rebuilt ({result.get('nodes')} nodes, {result.get('edges')} edges).")
