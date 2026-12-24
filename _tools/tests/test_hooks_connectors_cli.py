@@ -833,4 +833,37 @@ def test_connector_writes_preserve_symlinks_and_file_mode(
         assert "<!-- ai-brain:start -->" in updated
 
 
+def test_uv_run_commands_use_no_sync_to_avoid_windows_exe_locks(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from brain_wiki import hooks as hooks_mod
+
+    mgr = AgentConnectorManager(BrainConfig(vault_path=tmp_vault), home_dir=tmp_path)
+    mcp_args = mgr._build_mcp_args()
+    assert mcp_args[:3] == ["run", "--no-sync", "--directory"]
+    assert mcp_args[4:] == ["python", "-m", "brain_wiki.mcp_server", "--transport", "stdio"]
+
+    hook_cmd = mgr._hook_command("claude-session-start")
+    assert " run --no-sync --directory " in hook_cmd
+
+    captured: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> Any:
+        captured.append(list(cmd))
+        return None
+
+    monkeypatch.setattr(hooks_mod.shutil, "which", lambda _name: "/usr/bin/uv")
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    hooks_mod._default_spawn_rescue("claude", None, BrainConfig(vault_path=tmp_vault))
+    assert len(captured) == 1
+    assert captured[0][:4] == ["/usr/bin/uv", "run", "--no-sync", "--directory"]
+
+
+def test_cli_version_flag_reports_package_version() -> None:
+    runner = CliRunner()
+    res = runner.invoke(app, ["--version"])
+    assert res.exit_code == 0, res.output
+    assert res.output.strip().startswith("brain-wiki ")
 

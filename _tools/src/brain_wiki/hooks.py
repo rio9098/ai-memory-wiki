@@ -56,7 +56,7 @@ def _default_spawn_rescue(
     uv_bin = shutil.which("uv")
     tools_dir = (config.vault_path / "_tools").resolve()
     if uv_bin:
-        cmd = [uv_bin, "run", "--directory", str(tools_dir), "brain", "rescue", agent]
+        cmd = [uv_bin, "run", "--no-sync", "--directory", str(tools_dir), "brain", "rescue", agent]
     else:
         cmd = [sys.executable, "-m", "brain_wiki.cli", "rescue", agent]
 

@@ -29,6 +29,22 @@ Both scripts support `--provider <ollama|openai|anthropic|gemini|none>` / `-Prov
 
 Then open the `ai-memory-wiki` folder as a vault in **Obsidian** and restart your AI agents so they load the `ai-brain` MCP server and lifecycle hooks.
 
+## Updating an Existing Installation
+
+Pull updates, sync dependencies only when needed (safely handling Windows MCP locks), refresh connectors/hooks when changed, and verify with `brain doctor` in one command without touching `.env` or your personal notes:
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
+```
+
+```bash
+# macOS & Linux
+./scripts/update.sh
+```
+
+Both scripts support `--dry-run` / `-DryRun`, `--ref <tag|branch>` / `-Ref <tag|branch>`, `--force-sync` / `-ForceSync`, `--skip-connect` / `-SkipConnect`, and `--skip-doctor` / `-SkipDoctor`. Checking out a release tag via `--ref` / `-Ref` enters detached HEAD; pass `--ref main` / `-Ref main` later to return to `main`.
+
 ## Vault Layout
 
 ```text

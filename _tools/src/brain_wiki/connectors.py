@@ -535,16 +535,19 @@ class AgentConnectorManager:
     def _build_mcp_args(self) -> list[str]:
         return [
             "run",
+            "--no-sync",
             "--directory",
             str(self._tools_dir),
-            "brain-mcp",
+            "python",
+            "-m",
+            "brain_wiki.mcp_server",
             "--transport",
             "stdio",
         ]
 
     def _hook_command(self, event: str) -> str:
         uv_bin = _resolve_uv()
-        return f'"{uv_bin}" run --directory "{self._tools_dir}" brain hook {event}'
+        return f'"{uv_bin}" run --no-sync --directory "{self._tools_dir}" brain hook {event}'
 
     def _resolved_http_url(self, spec: dict[str, Any]) -> str:
         raw_url = str(spec.get("http_url") or _DEFAULT_HTTP_URL)
