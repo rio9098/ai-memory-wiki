@@ -1,0 +1,40 @@
+# Python / uv environment
+_tools/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local config
+.env
+
+# Obsidian volatile / local UI state
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/appearance.json
+.obsidian/core-plugins.json
+.obsidian/cache
+
+# Regenerable local index & graph artifacts
+_index/.cache/
+_index/*.md
+_index/graphify-out/*
+!_index/graphify-out/.gitkeep
+
+# Personal memory & per-machine generated files (Template Mode)
+# Remove or comment out this block ONLY if you want to sync personal notes to a PRIVATE Git repo.
+active/*
+!active/.gitkeep
+tasks/*
+!tasks/.gitkeep
+projects/*
+!projects/.gitkeep
+knowledge/*
+!knowledge/.gitkeep
+raw/*
+!raw/.gitkeep
+_schema/connectors/hermes/*
+!_schema/connectors/hermes/.gitkeep
+docs/superpowers/

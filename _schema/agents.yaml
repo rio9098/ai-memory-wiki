@@ -1,0 +1,94 @@
+# Declarative agent registry for `brain connect` / `brain disconnect` / `brain status`.
+# Path tokens supported across Windows, macOS, and Linux:
+#   ~                 -> Path.home()
+#   $XDG_CONFIG_HOME  -> os.environ["XDG_CONFIG_HOME"] or ~/.config
+# Adding a future agent only requires appending an entry here (~10 lines, zero Python changes).
+
+claude:
+  display_name: Claude Code
+  detect_paths:
+    - "~/.claude"
+    - "~/.claude.json"
+  mcp_config: "~/.claude.json"
+  mcp_format: json_mcpServers
+  transport: stdio
+  skill_path: "~/.claude/skills/ai-brain/SKILL.md"
+  instruction_file: "~/.claude/CLAUDE.md"
+  hooks_profile: claude
+  hooks_config: "~/.claude/settings.json"
+
+antigravity:
+  display_name: Antigravity
+  detect_paths:
+    - "~/.gemini/antigravity"
+  mcp_config: "~/.gemini/antigravity/mcp_config.json"
+  mcp_format: json_mcpServers
+  transport: stdio
+  skill_path: "~/.gemini/config/skills/ai-brain/SKILL.md"
+  instruction_file: "~/.gemini/GEMINI.md"
+  hooks_profile: antigravity
+  hooks_config: "~/.gemini/config/hooks.json"
+
+kilocode:
+  display_name: Kilo Code
+  detect_paths:
+    - "$XDG_CONFIG_HOME/kilo"
+    - "~/.config/kilo"
+  mcp_config: "$XDG_CONFIG_HOME/kilo/kilo.jsonc"
+  mcp_format: jsonc_mcp
+  transport: stdio
+  skill_path: "$XDG_CONFIG_HOME/kilo/skills/ai-brain/SKILL.md"
+  instruction_file: "$XDG_CONFIG_HOME/kilo/AGENTS.md"
+
+hermes:
+  display_name: Hermes (Docker HTTP)
+  detect_paths:
+    - "~/.hermes"
+  mcp_config: "~/.hermes/config.yaml"
+  mcp_format: yaml_mcp_servers
+  transport: http
+  http_url: "http://host.docker.internal:8765/mcp"
+  skill_path: "~/.hermes/skills/ai-brain/SKILL.md"
+  instruction_file: null
+  snippet_only: true
+
+cursor:
+  display_name: Cursor
+  detect_paths:
+    - "~/.cursor"
+  mcp_config: "~/.cursor/mcp.json"
+  mcp_format: json_mcpServers
+  transport: stdio
+  skill_path: "~/.cursor/skills/ai-brain/SKILL.md"
+  instruction_file: "~/.cursor/rules/ai-brain.md"
+
+codex:
+  display_name: Codex CLI
+  detect_paths:
+    - "~/.codex"
+  mcp_config: "~/.codex/config.toml"
+  mcp_format: toml_mcp
+  transport: stdio
+  skill_path: "~/.codex/skills/ai-brain/SKILL.md"
+  instruction_file: "~/.codex/AGENTS.md"
+
+opencode:
+  display_name: OpenCode
+  detect_paths:
+    - "$XDG_CONFIG_HOME/opencode"
+    - "~/.config/opencode"
+  mcp_config: "$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+  mcp_format: jsonc_mcp
+  transport: stdio
+  skill_path: "$XDG_CONFIG_HOME/opencode/skills/ai-brain/SKILL.md"
+  instruction_file: "$XDG_CONFIG_HOME/opencode/AGENTS.md"
+
+windsurf:
+  display_name: Windsurf
+  detect_paths:
+    - "~/.codeium/windsurf"
+  mcp_config: "~/.codeium/windsurf/mcp_config.json"
+  mcp_format: json_mcpServers
+  transport: stdio
+  skill_path: "~/.codeium/windsurf/skills/ai-brain/SKILL.md"
+  instruction_file: "~/.codeium/windsurf/memories/global_rules.md"

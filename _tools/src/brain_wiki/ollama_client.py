@@ -1,0 +1,92 @@
+"""On-demand Ollama HTTP client with VRAM keep-alive control and graceful offline fallback."""
+
+from __future__ import annotations
+
+import httpx
+
+_HEALTH_CHECK_TIMEOUT_S = 2.5
+
+
+class OllamaClient:
+    """Thin resilient client around a local or configured Ollama HTTP API."""
+
+    def __init__(
+        self,
+        host: str,
+        model: str,
+        keep_alive: str = "5m",
+        timeout: float = 60.0,
+    ) -> None:
+        self.host = host.rstrip("/")
+        self.model = model
+        self.keep_alive = keep_alive
+        self.timeout = timeout
+
+    def _fetch_tags(self) -> dict[str, object] | None:
+        try:
+            response = httpx.get(
+                f"{self.host}/api/tags",
+                timeout=_HEALTH_CHECK_TIMEOUT_S,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError, OSError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def is_available(self) -> bool:
+        """Return True if the Ollama server responds cleanly to ``GET /api/tags``."""
+        return self._fetch_tags() is not None
+
+    def model_installed(self) -> bool:
+        """Return True if ``self.model`` (or ``<model>:latest``) is installed in Ollama."""
+        payload = self._fetch_tags()
+        if payload is None:
+            return False
+        models = payload.get("models")
+        if not isinstance(models, list):
+            return False
+
+        candidates = {self.model, f"{self.model}:latest"}
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("name", "model"):
+                value = entry.get(key)
+                if isinstance(value, str) and value in candidates:
+                    return True
+        return False
+
+    def generate(
+        self,
+        prompt: str,
+        system: str | None = None,
+        json_mode: bool = False,
+    ) -> str | None:
+        """Call ``POST /api/generate`` with ``keep_alive`` set; return None on any error."""
+        payload: dict[str, object] = {
+            "model": self.model,
+            "prompt": prompt,
+            "stream": False,
+            "keep_alive": self.keep_alive,
+        }
+        if system is not None:
+            payload["system"] = system
+        if json_mode:
+            payload["format"] = "json"
+
+        try:
+            response = httpx.post(
+                f"{self.host}/api/generate",
+                json=payload,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError, OSError):
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        text = data.get("response")
+        return text if isinstance(text, str) else None

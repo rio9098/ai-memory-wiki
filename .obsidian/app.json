@@ -1,0 +1,6 @@
+{
+  "userIgnoreFilters": [
+    "_tools/",
+    "_index/.cache/"
+  ]
+}
