@@ -398,47 +398,60 @@ async def test_mcp_converts_vault_lock_timeout_to_actionable_tool_error(
 
 
 def test_stdio_transport_clean_handshake(tmp_vault: Path) -> None:
-    requests = "\n".join(
-        [
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": {"name": "pytest-stdio", "version": "0.1.0"},
-                    },
-                }
-            ),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-        ]
-    ) + "\n"
-
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [sys.executable, "-m", "brain_wiki.mcp_server", "--transport", "stdio", "--vault", str(tmp_vault)],
-        input=requests,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        timeout=15,
-        check=False,
     )
-    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    try:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
-    # Every non-empty stdout line must be valid JSON-RPC (no stray log corruption).
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    assert len(lines) == 2, f"Unexpected stdout lines: {lines!r}\nstderr: {proc.stderr}"
-    messages = [json.loads(line) for line in lines]
+        def _send(msg: dict[str, Any]) -> None:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
 
-    init_msg = next(msg for msg in messages if msg.get("id") == 1)
-    assert init_msg["result"]["serverInfo"]["name"] == "ai-memory-wiki"
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-stdio", "version": "0.1.0"},
+                },
+            }
+        )
+        init_line = proc.stdout.readline()
+        assert init_line.strip(), f"Empty initialize response; stderr: {proc.stderr.read()}"
+        init_msg = json.loads(init_line)
+        assert init_msg["id"] == 1
+        assert init_msg["result"]["serverInfo"]["name"] == "ai-memory-wiki"
 
-    list_msg = next(msg for msg in messages if msg.get("id") == 2)
-    tool_names = {tool["name"] for tool in list_msg["result"]["tools"]}
-    assert tool_names == EXPECTED_TOOLS
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+
+        list_line = proc.stdout.readline()
+        assert list_line.strip(), f"Empty tools/list response; stderr: {proc.stderr.read()}"
+        list_msg = json.loads(list_line)
+        assert list_msg["id"] == 2
+        tool_names = {tool["name"] for tool in list_msg["result"]["tools"]}
+        assert tool_names == EXPECTED_TOOLS
+
+        proc.stdin.close()
+        trailing_stdout = proc.stdout.read()
+        stderr = proc.stderr.read()
+        returncode = proc.wait(timeout=15)
+        assert returncode == 0, f"stderr: {stderr}"
+        assert trailing_stdout.strip() == "", f"Unexpected trailing stdout: {trailing_stdout!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 @pytest.mark.asyncio
