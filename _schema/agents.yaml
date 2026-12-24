@@ -21,7 +21,8 @@ antigravity:
   display_name: Antigravity
   detect_paths:
     - "~/.gemini/antigravity"
-  mcp_config: "~/.gemini/antigravity/mcp_config.json"
+    - "~/.gemini/config/mcp_config.json"
+  mcp_config: "~/.gemini/config/mcp_config.json"
   mcp_format: json_mcpServers
   transport: stdio
   skill_path: "~/.gemini/config/skills/ai-brain/SKILL.md"

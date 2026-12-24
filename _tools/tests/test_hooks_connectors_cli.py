@@ -194,7 +194,8 @@ def test_connect_and_disconnect_preserves_existing_configs_hooks_and_kilo_jsonc_
     claude_md.write_text("# My Claude Rules\nKeep these rules.\n", encoding="utf-8")
 
     # Seed existing Antigravity configs (existing MCP + existing named hook + GEMINI.md).
-    agy_mcp = fake_home / ".gemini" / "antigravity" / "mcp_config.json"
+    (fake_home / ".gemini" / "antigravity").mkdir(parents=True, exist_ok=True)
+    agy_mcp = fake_home / ".gemini" / "config" / "mcp_config.json"
     _write_json(agy_mcp, {"mcpServers": {"local-tool": {"command": "lt"}}})
     agy_hooks_path = fake_home / ".gemini" / "config" / "hooks.json"
     _write_json(
