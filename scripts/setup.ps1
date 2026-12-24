@@ -206,7 +206,7 @@ if (Test-Path -LiteralPath $EnvFile) {
         $modelNote = ", set BRAIN_LLM_MODEL=$EffectiveModel"
     }
     $baseNote = ""
-    if ($BaseUrl) {
+    if (($Provider -ne "ollama") -and $BaseUrl) {
         $baseNote = ", set BRAIN_LLM_BASE_URL=$BaseUrl"
     }
     Write-Host "[dry-run] Would copy $EnvExample to $EnvFile, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_LLM_PROVIDER=$Provider$modelNote$baseNote, and write UTF-8 without BOM."
@@ -236,10 +236,10 @@ if (Test-Path -LiteralPath $EnvFile) {
         } elseif (($Provider -eq "ollama") -and ($line -match "^BRAIN_OLLAMA_MODEL=")) {
             $outLines.Add("BRAIN_OLLAMA_MODEL=$EffectiveModel")
             $ollamaModelSet = $true
-        } elseif (($Provider -ne "ollama") -and $EffectiveModel -and ($line -match "^(#\s*)?BRAIN_LLM_MODEL=")) {
+        } elseif (($Provider -ne "ollama") -and (-not $llmModelSet) -and $EffectiveModel -and ($line -match "^(?:# )?BRAIN_LLM_MODEL=$")) {
             $outLines.Add("BRAIN_LLM_MODEL=$EffectiveModel")
             $llmModelSet = $true
-        } elseif (($Provider -ne "ollama") -and $BaseUrl -and ($line -match "^(#\s*)?BRAIN_LLM_BASE_URL=")) {
+        } elseif (($Provider -ne "ollama") -and (-not $llmBaseSet) -and $BaseUrl -and ($line -match "^(?:# )?BRAIN_LLM_BASE_URL=$")) {
             $outLines.Add("BRAIN_LLM_BASE_URL=$BaseUrl")
             $llmBaseSet = $true
         } else {

@@ -205,10 +205,10 @@ for line in lines:
     elif provider == "ollama" and line.startswith("BRAIN_OLLAMA_MODEL="):
         out.append(f"BRAIN_OLLAMA_MODEL={model}")
         ollama_model_set = True
-    elif provider != "ollama" and model and re.match(r"^(#\s*)?BRAIN_LLM_MODEL=", line):
+    elif provider != "ollama" and not llm_model_set and model and re.match(r"^(?:# )?BRAIN_LLM_MODEL=$", line):
         out.append(f"BRAIN_LLM_MODEL={model}")
         llm_model_set = True
-    elif provider != "ollama" and base_url and re.match(r"^(#\s*)?BRAIN_LLM_BASE_URL=", line):
+    elif provider != "ollama" and not llm_base_set and base_url and re.match(r"^(?:# )?BRAIN_LLM_BASE_URL=$", line):
         out.append(f"BRAIN_LLM_BASE_URL={base_url}")
         llm_base_set = True
     else:
@@ -287,7 +287,7 @@ elif [[ "${DRY_RUN}" -eq 1 ]]; then
         model_note=", set BRAIN_LLM_MODEL=${MODEL}"
     fi
     base_note=""
-    if [[ -n "${BASE_URL}" ]]; then
+    if [[ "${PROVIDER}" != "ollama" && -n "${BASE_URL}" ]]; then
         base_note=", set BRAIN_LLM_BASE_URL=${BASE_URL}"
     fi
     echo "[dry-run] Would copy ${ENV_EXAMPLE} to ${ENV_FILE}, generate a 32-byte hex BRAIN_HTTP_TOKEN, set BRAIN_LLM_PROVIDER=${PROVIDER}${model_note}${base_note}, and write UTF-8 without BOM."

@@ -17,7 +17,7 @@ from typing import Any
 
 from brain_wiki.config import BrainConfig
 from brain_wiki.indexer import Tier1Indexer
-from brain_wiki.llm_client import LLMClient
+from brain_wiki.llm_client import LLMClient, _is_loopback_url
 from brain_wiki.models import NoteType, SearchHit
 
 _CONTENT_DIRS: tuple[str, ...] = ("active", "tasks", "projects", "knowledge", "raw")
@@ -248,10 +248,11 @@ class GraphifyBridge:
             if self.llm.model:
                 env["OPENAI_MODEL"] = self.llm.model
             base_url = getattr(self.llm, "base_url", None) or self.config.llm_base_url
-            if base_url:
-                cleaned_base = str(base_url).rstrip("/")
-                if self.config.llm_base_url or cleaned_base != "https://api.openai.com/v1":
-                    env["OPENAI_BASE_URL"] = cleaned_base
+            cleaned_base = str(base_url).rstrip("/") if base_url else ""
+            if cleaned_base and (self.config.llm_base_url or cleaned_base != "https://api.openai.com/v1"):
+                env["OPENAI_BASE_URL"] = cleaned_base
+            if not env.get("OPENAI_API_KEY") and cleaned_base and _is_loopback_url(cleaned_base):
+                env["OPENAI_API_KEY"] = "local"
             return env
 
         if provider == "anthropic":
@@ -267,6 +268,8 @@ class GraphifyBridge:
             if api_key:
                 env["GEMINI_API_KEY"] = str(api_key)
                 env["GOOGLE_API_KEY"] = str(api_key)
+            if self.config.llm_base_url:
+                env["GEMINI_BASE_URL"] = self.config.llm_base_url.rstrip("/")
             return env
 
         return env

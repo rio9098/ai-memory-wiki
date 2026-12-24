@@ -433,10 +433,11 @@ def test_graphify_bridge_dispatches_cloud_and_none_providers(
     assert observed["cmd"][observed["cmd"].index("--backend") + 1] == "claude"
     assert observed["env"]["ANTHROPIC_API_KEY"] == "sk-ant-test"
 
-    # Gemini -> --backend gemini + both GEMINI_API_KEY & GOOGLE_API_KEY
+    # Gemini -> --backend gemini + both GEMINI_API_KEY & GOOGLE_API_KEY + GEMINI_BASE_URL when set
     gem_cfg = BrainConfig(
         vault_path=tmp_vault,
         llm_provider="gemini",
+        llm_base_url="https://gemini-proxy.example.test/v1beta/openai/",
         llm_model="gemini-2.5-flash",
         llm_api_key="AIza-test-key",
     )
@@ -444,6 +445,29 @@ def test_graphify_bridge_dispatches_cloud_and_none_providers(
     assert observed["cmd"][observed["cmd"].index("--backend") + 1] == "gemini"
     assert observed["env"]["GEMINI_API_KEY"] == "AIza-test-key"
     assert observed["env"]["GOOGLE_API_KEY"] == "AIza-test-key"
+    assert observed["env"]["GEMINI_BASE_URL"] == "https://gemini-proxy.example.test/v1beta/openai"
+
+    # Loopback no-key OpenAI-compatible server sets OPENAI_API_KEY="local" for Graphify.
+    local_cfg = BrainConfig(
+        vault_path=tmp_vault,
+        llm_provider="openai",
+        llm_base_url="http://127.0.0.1:1234/v1",
+        llm_model="local-qwen",
+        llm_api_key=None,
+    )
+    local_client = create_llm_client(local_cfg)
+    monkeypatch.setattr(local_client, "is_available", lambda: True)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert GraphifyBridge(local_cfg, local_client).reindex()["status"] == "ok"
+    assert observed["cmd"][observed["cmd"].index("--backend") + 1] == "openai"
+    assert observed["env"]["OPENAI_BASE_URL"] == "http://127.0.0.1:1234/v1"
+    assert observed["env"]["OPENAI_MODEL"] == "local-qwen"
+    assert observed["env"]["OPENAI_API_KEY"] == "local"
+
+    # Also overrides blank OPENAI_API_KEY="" on loopback servers.
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    assert GraphifyBridge(local_cfg, local_client).reindex()["status"] == "ok"
+    assert observed["env"]["OPENAI_API_KEY"] == "local"
 
 
 def test_rescue_redacts_secrets_before_sending_to_cloud_provider(
