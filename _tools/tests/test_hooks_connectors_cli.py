@@ -782,3 +782,55 @@ def test_connector_writes_are_atomic_and_clean_up_temp_on_failure(
     assert not seen_tmp_paths[0].exists()
 
 
+def test_connector_writes_preserve_symlinks_and_file_mode(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import stat
+
+    fake_home = tmp_path / "symlink-home"
+    claude_json = fake_home / ".claude.json"
+    _write_json(claude_json, {"theme": "dark", "mcpServers": {}})
+
+    # Track copymode calls on all OSes and verify actual 0o600 mode preservation on POSIX.
+    copymode_calls: list[tuple[Path, Path]] = []
+    real_copymode = shutil.copymode
+
+    def spy_copymode(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        copymode_calls.append((Path(src), Path(dst)))
+        real_copymode(src, dst)
+
+    monkeypatch.setattr(shutil, "copymode", spy_copymode)
+    if os.name != "nt":
+        os.chmod(claude_json, 0o600)
+
+    # Create a symlinked CLAUDE.md pointing into a dotfiles repo when symlinks are supported.
+    dotfiles_dir = tmp_path / "dotfiles"
+    dotfiles_dir.mkdir()
+    real_claude_md = dotfiles_dir / "CLAUDE.md"
+    real_claude_md.write_text("# Dotfiles Claude Rules\n", encoding="utf-8")
+    claude_md_link = fake_home / ".claude" / "CLAUDE.md"
+    claude_md_link.parent.mkdir(parents=True, exist_ok=True)
+    symlink_supported = True
+    try:
+        claude_md_link.symlink_to(real_claude_md)
+    except OSError:
+        symlink_supported = False
+
+    mgr = AgentConnectorManager(BrainConfig(vault_path=tmp_vault), home_dir=fake_home)
+    mgr.connect("claude", dry_run=False, install_hooks=False)
+
+    assert any(src.resolve() == claude_json.resolve() for src, _ in copymode_calls)
+    if os.name != "nt":
+        assert stat.S_IMODE(claude_json.stat().st_mode) == 0o600
+
+    if symlink_supported:
+        assert claude_md_link.is_symlink()
+        assert claude_md_link.resolve() == real_claude_md.resolve()
+        updated = real_claude_md.read_text(encoding="utf-8")
+        assert "# Dotfiles Claude Rules" in updated
+        assert "<!-- ai-brain:start -->" in updated
+
+
+

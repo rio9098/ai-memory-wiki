@@ -193,6 +193,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
                     repo_path=repo_path,
                     max_chars=_RESUME_MAX_CHARS,
                 )
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -218,6 +220,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
                 )
                 _sync_tier1()
                 return _note_summary(record)
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -255,6 +259,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
                 )
                 _sync_tier1()
                 return _note_summary(record)
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -279,6 +285,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
                 _sync_tier1()
                 _mark_graphify_dirty()
                 return _note_summary(record, graphify_dirty=True)
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -293,6 +301,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
             with lock:
                 hits = search_engine.query(query=query, scope=scope, limit=limit)
                 return [hit.model_dump(mode="json") for hit in hits]
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -306,6 +316,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
             with lock:
                 record = vault.get_note(path_or_id=path_or_id, section=section)
                 return _note_detail(record)
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -336,6 +348,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
                 _sync_tier1()
                 _mark_graphify_dirty()
                 return _note_summary(record, include_supersedes=True, graphify_dirty=True)
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
@@ -345,6 +359,8 @@ def create_mcp_server(config: BrainConfig) -> MCPServer:
         try:
             with lock:
                 return [_note_summary(record) for record in vault.list_active()]
+        except TimeoutError as exc:
+            raise ToolError("Vault is busy (lock timeout); please retry.") from exc
         except (PermissionError, FileNotFoundError, KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 

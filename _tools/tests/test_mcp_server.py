@@ -375,6 +375,28 @@ async def test_mcp_blocks_reading_or_superseding_env_and_non_content_files(tmp_v
     assert env_file.read_text(encoding="utf-8") == env_original
 
 
+@pytest.mark.asyncio
+async def test_mcp_converts_vault_lock_timeout_to_actionable_tool_error(
+    tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from brain_wiki import vault as vault_mod
+
+    @contextmanager
+    def fake_timeout_lock(*args: Any, **kwargs: Any):
+        raise TimeoutError("timed out waiting for vault lock")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(vault_mod, "vault_lock", fake_timeout_lock)
+    server = create_mcp_server(BrainConfig(vault_path=tmp_vault))
+
+    with pytest.raises(Exception, match=r"(?i)vault is busy.*retry"):
+        await server.call_tool(
+            "brain_start_task",
+            {"title": "Contended Task", "goal": "Test timeout mapping", "agent": "claude"},
+        )
+
+
 def test_stdio_transport_clean_handshake(tmp_vault: Path) -> None:
     requests = "\n".join(
         [

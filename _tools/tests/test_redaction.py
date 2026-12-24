@@ -182,3 +182,31 @@ def test_redact_secrets_additional_patterns_prose_safety_and_idempotency() -> No
     assert "https://[REDACTED]@git.example.com/repo.git" in redacted
     assert redact_secrets(redacted) == (redacted, 0)
 
+
+def test_redact_secrets_catches_short_passwords_without_redacting_benign_sentinels() -> None:
+    sample = "\n".join(
+        [
+            "password: hunter2",
+            "api_key=abc123",
+            'db_password="s3cr3t"',
+            "token = None",
+            "password: false",
+            "password: disabled",
+            "api_key: placeholder",
+        ]
+    )
+    redacted, count = redact_secrets(sample)
+    assert count == 3
+    assert "hunter2" not in redacted
+    assert "abc123" not in redacted
+    assert "s3cr3t" not in redacted
+    assert "password: [REDACTED]" in redacted
+    assert "api_key=[REDACTED]" in redacted
+    assert 'db_password="[REDACTED]"' in redacted
+    assert "token = None" in redacted
+    assert "password: false" in redacted
+    assert "password: disabled" in redacted
+    assert "api_key: placeholder" in redacted
+    assert redact_secrets(redacted) == (redacted, 0)
+
+

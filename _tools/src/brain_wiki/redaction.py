@@ -20,7 +20,25 @@ _URL_CRED_RE = re.compile(
 )
 _ENV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:api[-_]?key|secret|token|password))(\s*[:=]\s*)"
-    r"(?:\"([^\n\"]{8,})\"|'([^\n']{8,})'|([^\s'\"]{8,}))"
+    r"(?:\"([^\n\"]{6,})\"|'([^\n']{6,})'|([^\s'\"]{6,}))"
+)
+_BENIGN_ENV_VALUES: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "unset",
+        "empty",
+        "missing",
+        "disabled",
+        "enabled",
+        "required",
+        "optional",
+        "example",
+        "placeholder",
+        "redacted",
+    }
 )
 _RAW_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
@@ -80,7 +98,7 @@ def redact_secrets(text: str) -> tuple[str, int]:
             quote, value = "'", match.group(4)
         else:
             quote, value = "", match.group(5)
-        if _is_already_redacted(value):
+        if _is_already_redacted(value) or value.strip().lower() in _BENIGN_ENV_VALUES:
             return match.group(0)
         total += 1
         return f"{key}{sep}{quote}{REDACTED_MARKER}{quote}"

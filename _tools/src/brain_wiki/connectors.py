@@ -445,14 +445,21 @@ class AgentConnectorManager:
             if existed:
                 backup = _backup_file(target)
                 entry["backup"] = str(backup)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = _unique_temp_path(target)
+            write_target = target.resolve() if target.is_symlink() else target
+            write_target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = _unique_temp_path(write_target)
+            target_existed = write_target.exists()
             try:
-                with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                open_mode = 0o600 if target_existed else 0o666
+                fd = os.open(tmp_path, open_flags, open_mode)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                     handle.write(content)
                     handle.flush()
                     os.fsync(handle.fileno())
-                _replace_with_retry(tmp_path, target)
+                if target_existed:
+                    shutil.copymode(write_target, tmp_path)
+                _replace_with_retry(tmp_path, write_target)
             except Exception:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)

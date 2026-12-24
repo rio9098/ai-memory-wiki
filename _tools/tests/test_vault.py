@@ -615,6 +615,12 @@ def test_vault_blocks_reads_and_writes_outside_content_markdown_directories(tmp_
         with pytest.raises(PermissionError):
             store._atomic_write_text(bad_write, "overwrite")
 
+    # Knowledge categories cannot escape knowledge/ into active/, tasks/, or projects/.
+    for escaping_category in ("../active", "../tasks", "../projects", str(tmp_vault / "active")):
+        with pytest.raises(PermissionError, match="knowledge/"):
+            store.save_knowledge("Escaped Note", escaping_category, "Should fail.", agent="claude")
+    assert store.list_active() == []
+
     # Legitimate read of raw/*.md and linter write to _index/LINT_REPORT.md still work.
     raw_note = tmp_vault / "raw" / "paper.md"
     raw_note.write_text("# Source Paper\n\nImmutable reference.\n", encoding="utf-8")

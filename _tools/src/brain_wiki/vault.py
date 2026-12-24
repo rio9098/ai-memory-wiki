@@ -588,9 +588,13 @@ class VaultStore:
         return candidate
 
     def _resolve_knowledge_target(self, category: str, slug: str) -> Path:
+        knowledge_dir = (self.vault_path / "knowledge").resolve()
         raw_category = (category or "").strip()
         if raw_category and Path(raw_category).is_absolute():
-            return self._assert_writable(Path(raw_category) / f"{slug}.md")
+            candidate = self._assert_writable(Path(raw_category) / f"{slug}.md")
+            if not candidate.is_relative_to(knowledge_dir):
+                raise PermissionError(f"Knowledge category must stay inside knowledge/: {category!r}")
+            return candidate
 
         parts: list[str] = []
         for segment in raw_category.replace("\\", "/").split("/"):
@@ -602,9 +606,10 @@ class VaultStore:
             else:
                 parts.append(_slugify(seg))
 
-        base_dir = self.vault_path / "knowledge"
-        target_dir = base_dir.joinpath(*parts) if parts else base_dir
+        target_dir = knowledge_dir.joinpath(*parts) if parts else knowledge_dir
         target = self._assert_writable(target_dir / f"{slug}.md")
+        if not target.is_relative_to(knowledge_dir):
+            raise PermissionError(f"Knowledge category must stay inside knowledge/: {category!r}")
         return target
 
     def _ensure_project_hub(
@@ -996,15 +1001,28 @@ class VaultStore:
                 return record.model_copy(update={"body": content})
         raise KeyError(f"Section {section!r} not found in {record.rel_path}")
 
+    def _is_scannable_note(self, path: Path, folder_root: Path) -> bool:
+        if not path.is_file() or _is_temp_file(path):
+            return False
+        try:
+            resolved = self._assert_inside_vault(path)
+        except PermissionError:
+            return False
+        if not resolved.is_relative_to(folder_root):
+            return False
+        if self._has_dot_segment(resolved):
+            return False
+        return resolved.suffix.lower() == ".md"
+
     def list_active(self) -> list[NoteRecord]:
         """Return all active task notes sorted by most recently updated first."""
-        active_dir = self.vault_path / "active"
+        active_dir = (self.vault_path / "active").resolve()
         if not active_dir.is_dir():
             return []
         notes = [
             self._load_note(path)
             for path in active_dir.rglob("*.md")
-            if path.is_file() and not _is_temp_file(path)
+            if self._is_scannable_note(path, active_dir)
         ]
         notes.sort(key=lambda n: (n.frontmatter.updated, n.frontmatter.id), reverse=True)
         return notes
@@ -1014,11 +1032,11 @@ class VaultStore:
         folders = (*_CONTENT_DIRS, "raw") if include_raw else _CONTENT_DIRS
         notes: list[NoteRecord] = []
         for folder in folders:
-            folder_path = self.vault_path / folder
+            folder_path = (self.vault_path / folder).resolve()
             if not folder_path.is_dir():
                 continue
             for md_path in sorted(folder_path.rglob("*.md")):
-                if md_path.is_file() and not _is_temp_file(md_path):
+                if self._is_scannable_note(md_path, folder_path):
                     notes.append(self._load_note(md_path))
         notes.sort(key=lambda n: n.rel_path)
         return notes
