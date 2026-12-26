@@ -162,7 +162,8 @@ def test_update_scripts_encoding_flags_and_docs() -> None:
         "--skip-connect",
         "--skip-doctor",
         "--dry-run",
-        "git pull --ff-only",
+        "rev-list",
+        "merge --ff-only",
         "switch --detach",
         "uv sync --locked",
         "--check",
@@ -252,7 +253,8 @@ def test_update_sh_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -
     assert bad.returncode == 2
     assert "must not start with '-'" in bad.stderr
 
-    # 2. Push a docs-only commit to origin; dry-run must not mutate HEAD or invoke uv.
+    # 2. Push a docs-only commit to origin (no release tags yet):
+    #    dry-run must not mutate HEAD or invoke uv; plain update with zero tags directs to --ref main.
     (seed / "README.md").write_text("# v2\n", encoding="utf-8")
     _git(seed, "add", "README.md")
     _git(seed, "commit", "-m", "docs: update readme")
@@ -264,18 +266,22 @@ def test_update_sh_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -
     assert _git(clone, "rev-parse", "HEAD") == head_before
     assert not log_file.exists()
 
+    no_tags = run_sh()
+    assert no_tags.returncode != 0
+    assert "--ref main" in (no_tags.stdout + no_tags.stderr)
+
     # 3. Untracked .env must NOT block update; dirty tracked file MUST block.
     (clone / ".env").write_text("BRAIN_HTTP_TOKEN=secret\n", encoding="utf-8")
     (clone / "README.md").write_text("# dirty local edit\n", encoding="utf-8")
-    blocked = run_sh()
+    blocked = run_sh("--ref", "main")
     assert blocked.returncode != 0
     assert "Uncommitted changes" in blocked.stderr
     assert (clone / "README.md").read_text(encoding="utf-8") == "# dirty local edit\n"
     _git(clone, "checkout", "--", "README.md")
 
-    # 4. Already-synced venv: advances HEAD, runs `--check` (passes -> skips `sync --locked`),
+    # 4. Explicit --ref main advances branch, runs `--check` (passes -> skips `sync --locked`),
     #    and runs idempotent connect + doctor.
-    ok1 = run_sh()
+    ok1 = run_sh("--ref", "main")
     assert ok1.returncode == 0, f"{ok1.stdout}\n{ok1.stderr}"
     assert (clone / "README.md").read_text(encoding="utf-8") == "# v2\n"
     assert (clone / ".env").read_text(encoding="utf-8") == "BRAIN_HTTP_TOKEN=secret\n"
@@ -290,7 +296,7 @@ def test_update_sh_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -
     #    `--check` fails -> updater MUST run `uv sync --locked` automatically.
     log_file.unlink()
     outdated_flag.write_text("stale\n", encoding="utf-8")
-    ok_stale = run_sh("--skip-connect")
+    ok_stale = run_sh("--ref", "main", "--skip-connect")
     assert ok_stale.returncode == 0, f"{ok_stale.stdout}\n{ok_stale.stderr}"
     calls_stale = log_file.read_text(encoding="utf-8").splitlines()
     assert any("sync --locked --check" in c for c in calls_stale)
@@ -299,26 +305,139 @@ def test_update_sh_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -
     assert not outdated_flag.exists()
 
     # 6. Tag checkout enters detached HEAD cleanly via `git switch --detach`;
-    #    plain run then errors with guidance; `--ref main` returns to main.
+    #    plain run stays cleanly on latest release (not an error); `--ref main` returns to main.
     log_file.unlink()
-    (seed / "_tools" / "pyproject.toml").write_text('[project]\nname = "brain-wiki"\nversion = "0.2.0"\n', encoding="utf-8")
+    (seed / "_tools" / "pyproject.toml").write_text('[project]\nname = "brain-wiki"\nversion = "1.0.0"\n', encoding="utf-8")
     _git(seed, "add", ".")
-    _git(seed, "commit", "-m", "feat: v0.2.0")
-    _git(seed, "tag", "-a", "v0.2.0", "-m", "Release v0.2.0")
+    _git(seed, "commit", "-m", "chore(release): v1.0.0")
+    _git(seed, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
     _git(seed, "push", "origin", "main", "--tags")
 
-    ok_tag = run_sh("--ref", "v0.2.0")
+    ok_tag = run_sh("--ref", "v1.0.0")
     assert ok_tag.returncode == 0, f"{ok_tag.stdout}\n{ok_tag.stderr}"
-    assert _git(clone, "rev-parse", "HEAD") == _git(seed, "rev-parse", "v0.2.0^{commit}")
-    assert "detached" in ok_tag.stdout.lower()
+    assert _git(clone, "rev-parse", "HEAD") == _git(seed, "rev-parse", "v1.0.0^{commit}")
 
-    detached_plain = run_sh()
-    assert detached_plain.returncode != 0
-    assert "detached HEAD" in detached_plain.stderr
+    detached_plain = run_sh("--skip-connect", "--skip-doctor")
+    assert detached_plain.returncode == 0, f"{detached_plain.stdout}\n{detached_plain.stderr}"
+    assert "v1.0.0" in detached_plain.stdout
 
-    back_main = run_sh("--ref", "main")
+    back_main = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
     assert back_main.returncode == 0, f"{back_main.stdout}\n{back_main.stderr}"
     assert _git(clone, "symbolic-ref", "--short", "HEAD") == "main"
+
+
+def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
+    bash_exe = _bash_exe()
+    if not bash_exe:
+        pytest.skip("bash not available")
+
+    _origin, seed, clone, log_file, _outdated_flag = _create_mock_update_env(tmp_path)
+    bin_dir = tmp_path / "fake-bin"
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir.as_posix()}:{env.get('PATH', '')}" if sys.platform != "win32" else f"{bin_dir};{env.get('PATH', '')}"
+
+    def run_sh(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [bash_exe, (clone / "scripts" / "update.sh").as_posix(), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+
+    def publish_tag(pyproject_ver: str, tag: str) -> str:
+        (seed / "_tools" / "pyproject.toml").write_text(
+            f'[project]\nname = "brain-wiki"\nversion = "{pyproject_ver}"\n',
+            encoding="utf-8",
+        )
+        (seed / "README.md").write_text(f"# {tag}\n", encoding="utf-8")
+        _git(seed, "add", ".")
+        _git(seed, "commit", "-m", f"chore(release): {tag}")
+        _git(seed, "tag", "-a", tag, "-m", f"Release {tag}")
+        _git(seed, "push", "origin", "main", "--tags")
+        return _git(seed, "rev-parse", f"{tag}^{{commit}}")
+
+    # 1. Existing 0.1.0 install migrates smoothly to v1.0.0 (0.x exempted from major guard).
+    sha_100 = publish_tag("1.0.0", "v1.0.0")
+    dry = run_sh("--dry-run")
+    assert dry.returncode == 0, f"{dry.stdout}\n{dry.stderr}"
+    assert not log_file.exists()
+
+    up_100 = run_sh("--skip-connect", "--skip-doctor")
+    assert up_100.returncode == 0, f"{up_100.stdout}\n{up_100.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_100
+
+    # 2. Numeric SemVer sorting (v1.10.0 beats v1.9.0) and prerelease skipping (v1.11.0-rc.1 ignored).
+    publish_tag("1.9.0", "v1.9.0")
+    sha_1100 = publish_tag("1.10.0", "v1.10.0")
+    publish_tag("1.11.0rc1", "v1.11.0-rc.1")
+
+    up_1100 = run_sh("--skip-connect", "--skip-doctor")
+    assert up_1100.returncode == 0, f"{up_1100.stdout}\n{up_1100.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1100
+
+    # 3. Extra non-SemVer tag pointing at HEAD must not confuse installed-version detection.
+    _git(clone, "tag", "backup-2026")
+    steady = run_sh("--skip-connect", "--skip-doctor")
+    assert steady.returncode == 0, f"{steady.stdout}\n{steady.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1100
+    assert "v1.10.0" in steady.stdout
+
+    # 4. Within-major update alongside newer major: upgrades v1.10.0 -> v1.10.1 AND notices v2.0.0.
+    sha_1101 = publish_tag("1.10.1", "v1.10.1")
+    sha_200 = publish_tag("2.0.0", "v2.0.0")
+
+    up_1101 = run_sh("--skip-connect", "--skip-doctor")
+    assert up_1101.returncode == 0, f"{up_1101.stdout}\n{up_1101.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1101
+    combined_1101 = up_1101.stdout + up_1101.stderr
+    assert "v2.0.0" in combined_1101
+    assert "--ref v2.0.0" in combined_1101
+
+    # 5. Already on highest v1.x while v2.0.0 exists: exits 0 and prints v2.0.0 notice.
+    stay_1101 = run_sh("--skip-connect", "--skip-doctor")
+    assert stay_1101.returncode == 0, f"{stay_1101.stdout}\n{stay_1101.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1101
+    assert "v2.0.0" in (stay_1101.stdout + stay_1101.stderr)
+
+    # 6. Explicit major upgrade (--ref v2.0.0) and explicit rollback (--ref v1.10.1).
+    up_200 = run_sh("--ref", "v2.0.0", "--skip-connect", "--skip-doctor")
+    assert up_200.returncode == 0, f"{up_200.stdout}\n{up_200.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_200
+
+    rollback = run_sh("--ref", "v1.10.1", "--skip-connect", "--skip-doctor")
+    assert rollback.returncode == 0, f"{rollback.stdout}\n{rollback.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1101
+
+    # 7. No silent downgrade when on prerelease ahead of latest stable tag.
+    sha_210rc1 = publish_tag("2.1.0rc1", "v2.1.0-rc.1")
+    to_rc = run_sh("--ref", "v2.1.0-rc.1", "--skip-connect", "--skip-doctor")
+    assert to_rc.returncode == 0, f"{to_rc.stdout}\n{to_rc.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+
+    no_downgrade = run_sh("--skip-connect", "--skip-doctor")
+    assert no_downgrade.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+    assert "--ref" in (no_downgrade.stdout + no_downgrade.stderr)
+
+    # 8. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
+    back_main = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
+    assert back_main.returncode == 0
+    (clone / "local-note.md").write_text("# personal snapshot\n", encoding="utf-8")
+    _git(clone, "add", "local-note.md")
+    _git(clone, "commit", "-m", "snapshot: personal notes")
+    local_head = _git(clone, "rev-parse", "HEAD")
+
+    blocked_plain = run_sh("--skip-connect", "--skip-doctor")
+    assert blocked_plain.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (blocked_plain.stdout + blocked_plain.stderr).lower()
+
+    blocked_tag = run_sh("--ref", "v1.10.1", "--skip-connect", "--skip-doctor")
+    assert blocked_tag.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (blocked_tag.stdout + blocked_tag.stderr).lower()
 
 
 def test_update_ps1_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -> None:
