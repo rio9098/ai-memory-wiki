@@ -303,7 +303,9 @@ get_installed_version() {
 }
 
 # Resolves TARGET_TAG and NEWER_MAJOR_TAG for plain `./scripts/update.sh`.
+# Pass `1` as $1 in dry-run mode to allow empty local tag sets without failing.
 resolve_default_release_tag() {
+    local allow_no_tags="${1:-0}"
     TARGET_TAG=""
     NEWER_MAJOR_TAG=""
 
@@ -351,6 +353,9 @@ resolve_default_release_tag() {
     done <<< "$(git -C "${VAULT_ROOT}" tag -l)"
 
     if [[ -z "${overall_latest}" ]]; then
+        if (( allow_no_tags == 1 )); then
+            return 0
+        fi
         echo "Error: No stable release tags (vX.Y.Z) found on origin." >&2
         echo "Pass '--ref main' if you want to track the development branch instead." >&2
         exit 1
@@ -451,9 +456,37 @@ NEWER_MAJOR_TAG=""
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] Would run: git -C \"${VAULT_ROOT}\" fetch --tags origin"
     if [[ -n "${REF}" ]]; then
-        echo "[dry-run] Would switch/update to ref: ${REF}"
+        if git -C "${VAULT_ROOT}" show-ref --verify --quiet "refs/remotes/origin/${REF}"; then
+            echo "[dry-run] Would switch/update to development branch: ${REF}"
+        else
+            check_unpushed_local_commits
+            if git -C "${VAULT_ROOT}" rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
+                echo "[dry-run] Would check out version ref '${REF}' (detached HEAD)."
+            else
+                echo "[dry-run] Note: Ref '${REF}' is not cached locally yet (tags/refs may not have been fetched from origin); a live run will fetch before checking it out."
+            fi
+        fi
     else
-        echo "[dry-run] Would resolve the latest compatible stable release tag (vX.Y.Z) and check it out with 'git switch --detach <tag>'."
+        check_unpushed_local_commits
+        resolve_default_release_tag 1
+        if [[ -z "${TARGET_TAG}" ]]; then
+            echo "[dry-run] Note: No stable release tags (vX.Y.Z) found locally (tags may not have been fetched from origin yet). A live run will fetch tags and check out the latest compatible release."
+        else
+            TARGET_COMMIT="$(git -C "${VAULT_ROOT}" rev-parse --verify "${TARGET_TAG}^{commit}")"
+            if [[ "${OLD_HEAD}" == "${TARGET_COMMIT}" ]]; then
+                echo "[dry-run] Already on latest local compatible release: ${TARGET_TAG} (${TARGET_COMMIT:0:7})."
+            elif git -C "${VAULT_ROOT}" merge-base --is-ancestor "${TARGET_COMMIT}" "${OLD_HEAD}" 2>/dev/null; then
+                echo "Error: Current HEAD (${OLD_HEAD:0:7}) is already ahead of release ${TARGET_TAG} (${TARGET_COMMIT:0:7})." >&2
+                echo "Refusing to downgrade automatically. Pass '--ref ${TARGET_TAG}' to switch to the release explicitly, or '--ref main' to stay on main." >&2
+                exit 1
+            else
+                echo "[dry-run] Would check out release ${TARGET_TAG} (${TARGET_COMMIT:0:7}, detached HEAD) based on local tags."
+            fi
+            if [[ -n "${NEWER_MAJOR_TAG}" ]]; then
+                warn "A new major release (${NEWER_MAJOR_TAG}) is available and may include breaking changes."
+                warn "Review release notes at ${RELEASES_BASE_URL}/${NEWER_MAJOR_TAG}, then upgrade explicitly with: ./scripts/update.sh --ref ${NEWER_MAJOR_TAG}"
+            fi
+        fi
     fi
 else
     git -C "${VAULT_ROOT}" fetch --tags origin

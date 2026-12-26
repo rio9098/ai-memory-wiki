@@ -283,6 +283,8 @@ def test_release_workflow_yaml_structure_and_pinning() -> None:
     publish_runs = "\n".join(s.get("run", "") for s in jobs["publish"].get("steps", []))
     assert "gh release view" in publish_runs, "publish job must check 'gh release view' for idempotent re-runs"
     assert "gh release edit" in publish_runs, "publish job must update existing release on re-run"
+    assert "--prerelease" in publish_runs, "publish job must mark prereleases with --prerelease"
+    assert "--latest" not in publish_runs, "publish job should omit --latest so GitHub determines Latest automatically"
 
     # Verify job must check out full history, fetch origin main, and run verify_release.py
     # WITHOUT --skip-git-ancestor or --skip-uv-lock-check.

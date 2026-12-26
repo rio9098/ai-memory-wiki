@@ -263,7 +263,8 @@ function Get-InstalledSemVer {
 function Resolve-DefaultReleaseTag {
     param(
         [string]$GitExe,
-        [PSCustomObject]$Installed
+        [PSCustomObject]$Installed,
+        [switch]$AllowNoTags
     )
 
     $tagListCheck = Invoke-QuietCheck -FilePath $GitExe -Arguments @("-C", $VaultRoot, "tag", "-l")
@@ -297,6 +298,12 @@ function Resolve-DefaultReleaseTag {
     }
 
     if ($null -eq $overallLatest) {
+        if ($AllowNoTags) {
+            return [PSCustomObject]@{
+                TargetTag     = ""
+                NewerMajorTag = ""
+            }
+        }
         throw "No stable release tags (vX.Y.Z) found on origin. Pass '-Ref main' if you want to track the development branch instead."
     }
 
@@ -519,9 +526,46 @@ $NewerMajorTag = ""
 if ($DryRun) {
     Write-Host "[dry-run] Would run: git -C `"$VaultRoot`" fetch --tags origin"
     if ($Ref) {
-        Write-Host "[dry-run] Would switch/update to ref: $Ref"
+        $remoteBranchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "show-ref", "--verify", "--quiet", "refs/remotes/origin/$Ref")
+        if ($remoteBranchCheck.ExitCode -eq 0) {
+            Write-Host "[dry-run] Would switch/update to development branch: $Ref"
+        } else {
+            Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
+            $commitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "--quiet", "$Ref^{commit}")
+            if ($commitCheck.ExitCode -eq 0) {
+                Write-Host "[dry-run] Would check out version ref '$Ref' (detached HEAD)."
+            } else {
+                Write-Host "[dry-run] Note: Ref '$Ref' is not cached locally yet (tags/refs may not have been fetched from origin); a live run will fetch before checking it out."
+            }
+        }
     } else {
-        Write-Host "[dry-run] Would resolve the latest compatible stable release tag (vX.Y.Z) and check it out with 'git switch --detach <tag>'."
+        Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
+        $resolved = Resolve-DefaultReleaseTag -GitExe $gitCmd.Source -Installed $InstalledSemVer -AllowNoTags
+        $targetTag = $resolved.TargetTag
+        $NewerMajorTag = $resolved.NewerMajorTag
+
+        if (-not $targetTag) {
+            Write-Host "[dry-run] Note: No stable release tags (vX.Y.Z) found locally (tags may not have been fetched from origin yet). A live run will fetch tags and check out the latest compatible release."
+        } else {
+            $targetCommitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "$targetTag^{commit}")
+            if ($targetCommitCheck.ExitCode -ne 0 -or (-not $targetCommitCheck.Output)) {
+                throw "Could not resolve commit for release tag '$targetTag'."
+            }
+            $targetCommit = $targetCommitCheck.Output
+            if ($OldHead -eq $targetCommit) {
+                Write-Host "[dry-run] Already on latest local compatible release: $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))))."
+            } else {
+                $aheadCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "merge-base", "--is-ancestor", $targetCommit, $OldHead)
+                if ($aheadCheck.ExitCode -eq 0) {
+                    throw "Current HEAD ($($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))) is already ahead of release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length)))). Refusing to downgrade automatically. Pass '-Ref $targetTag' to switch to the release explicitly, or '-Ref main' to stay on main."
+                }
+                Write-Host "[dry-run] Would check out release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))), detached HEAD) based on local tags."
+            }
+            if ($NewerMajorTag) {
+                Write-WarnNote "A new major release ($NewerMajorTag) is available and may include breaking changes."
+                Write-WarnNote "Review release notes at $ReleasesBaseUrl/$NewerMajorTag, then upgrade explicitly with: .\scripts\update.ps1 -Ref $NewerMajorTag"
+            }
+        }
     }
 } else {
     & git -C $VaultRoot fetch --tags origin

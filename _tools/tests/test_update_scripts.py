@@ -360,9 +360,13 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
         return _git(seed, "rev-parse", f"{tag}^{{commit}}")
 
     # 1. Existing 0.1.0 install migrates smoothly to v1.0.0 (0.x exempted from major guard).
+    #    Before tags are fetched locally, --dry-run succeeds with a note instead of failing.
     sha_100 = publish_tag("1.0.0", "v1.0.0")
+    head_before_100 = _git(clone, "rev-parse", "HEAD")
     dry = run_sh("--dry-run")
     assert dry.returncode == 0, f"{dry.stdout}\n{dry.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == head_before_100
+    assert "not have been fetched" in (dry.stdout + dry.stderr).lower()
     assert not log_file.exists()
 
     up_100 = run_sh("--skip-connect", "--skip-doctor")
@@ -388,6 +392,15 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     # 4. Within-major update alongside newer major: upgrades v1.10.0 -> v1.10.1 AND notices v2.0.0.
     sha_1101 = publish_tag("1.10.1", "v1.10.1")
     sha_200 = publish_tag("2.0.0", "v2.0.0")
+
+    # Dry-run with locally fetched tags prints the resolved tag and major warning without mutating HEAD.
+    _git(clone, "fetch", "--tags", "origin")
+    dry_resolved = run_sh("--dry-run")
+    assert dry_resolved.returncode == 0, f"{dry_resolved.stdout}\n{dry_resolved.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1100
+    dry_combined = dry_resolved.stdout + dry_resolved.stderr
+    assert "v1.10.1" in dry_combined
+    assert "v2.0.0" in dry_combined
 
     up_1101 = run_sh("--skip-connect", "--skip-doctor")
     assert up_1101.returncode == 0, f"{up_1101.stdout}\n{up_1101.stderr}"
@@ -425,6 +438,11 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert "v2.1.0-rc.10" in (no_downgrade.stdout + no_downgrade.stderr)
     assert "--ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
+    dry_downgrade = run_sh("--dry-run")
+    assert dry_downgrade.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    assert "--ref" in (dry_downgrade.stdout + dry_downgrade.stderr)
+
     # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
     #    plain update must NOT silently downgrade back to v2.0.0.
     back_main_pre = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
@@ -446,11 +464,27 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert _git(clone, "rev-parse", "HEAD") == unreleased_head
     assert "--ref" in (no_silent_revert.stdout + no_silent_revert.stderr)
 
-    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
+    dry_ahead = run_sh("--dry-run")
+    assert dry_ahead.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "--ref" in (dry_ahead.stdout + dry_ahead.stderr)
+
+    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach
+    #    in both live runs and --dry-run.
     (clone / "local-note.md").write_text("# personal snapshot\n", encoding="utf-8")
     _git(clone, "add", "local-note.md")
     _git(clone, "commit", "-m", "snapshot: personal notes")
     local_head = _git(clone, "rev-parse", "HEAD")
+
+    dry_local_plain = run_sh("--dry-run")
+    assert dry_local_plain.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (dry_local_plain.stdout + dry_local_plain.stderr).lower()
+
+    dry_local_tag = run_sh("--ref", "v1.10.1", "--dry-run")
+    assert dry_local_tag.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (dry_local_tag.stdout + dry_local_tag.stderr).lower()
 
     blocked_plain = run_sh("--skip-connect", "--skip-doctor")
     assert blocked_plain.returncode != 0
@@ -698,9 +732,13 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
         return _git(seed, "rev-parse", f"{tag}^{{commit}}")
 
     # 1. Existing 0.1.0 install migrates smoothly to v1.0.0 (0.x exempted from major guard).
+    #    Before tags are fetched locally, -DryRun succeeds with a note instead of failing.
     sha_100 = publish_tag("1.0.0", "v1.0.0")
+    head_before_100 = _git(clone, "rev-parse", "HEAD")
     dry = run_ps("-DryRun")
     assert dry.returncode == 0, f"{dry.stdout}\n{dry.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == head_before_100
+    assert "not have been fetched" in (dry.stdout + dry.stderr).lower()
     assert not log_file.exists()
 
     up_100 = run_ps("-SkipConnect", "-SkipDoctor")
@@ -726,6 +764,15 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     # 4. Within-major update alongside newer major: upgrades v1.10.0 -> v1.10.1 AND notices v2.0.0.
     sha_1101 = publish_tag("1.10.1", "v1.10.1")
     sha_200 = publish_tag("2.0.0", "v2.0.0")
+
+    # Dry-run with locally fetched tags prints the resolved tag and major warning without mutating HEAD.
+    _git(clone, "fetch", "--tags", "origin")
+    dry_resolved = run_ps("-DryRun")
+    assert dry_resolved.returncode == 0, f"{dry_resolved.stdout}\n{dry_resolved.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1100
+    dry_combined = dry_resolved.stdout + dry_resolved.stderr
+    assert "v1.10.1" in dry_combined
+    assert "v2.0.0" in dry_combined
 
     up_1101 = run_ps("-SkipConnect", "-SkipDoctor")
     assert up_1101.returncode == 0, f"{up_1101.stdout}\n{up_1101.stderr}"
@@ -763,6 +810,11 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert "v2.1.0-rc.10" in (no_downgrade.stdout + no_downgrade.stderr)
     assert "-Ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
+    dry_downgrade = run_ps("-DryRun")
+    assert dry_downgrade.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    assert "-Ref" in (dry_downgrade.stdout + dry_downgrade.stderr)
+
     # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
     #    plain update must NOT silently downgrade back to v2.0.0.
     back_main_pre = run_ps("-Ref", "main", "-SkipConnect", "-SkipDoctor")
@@ -784,11 +836,27 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert _git(clone, "rev-parse", "HEAD") == unreleased_head
     assert "-Ref" in (no_silent_revert.stdout + no_silent_revert.stderr)
 
-    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
+    dry_ahead = run_ps("-DryRun")
+    assert dry_ahead.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "-Ref" in (dry_ahead.stdout + dry_ahead.stderr)
+
+    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach
+    #    in both live runs and -DryRun.
     (clone / "local-note.md").write_text("# personal snapshot\n", encoding="utf-8")
     _git(clone, "add", "local-note.md")
     _git(clone, "commit", "-m", "snapshot: personal notes")
     local_head = _git(clone, "rev-parse", "HEAD")
+
+    dry_local_plain = run_ps("-DryRun")
+    assert dry_local_plain.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (dry_local_plain.stdout + dry_local_plain.stderr).lower()
+
+    dry_local_tag = run_ps("-Ref", "v1.10.1", "-DryRun")
+    assert dry_local_tag.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == local_head
+    assert "local commit" in (dry_local_tag.stdout + dry_local_tag.stderr).lower()
 
     blocked_plain = run_ps("-SkipConnect", "-SkipDoctor")
     assert blocked_plain.returncode != 0
