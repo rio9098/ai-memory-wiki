@@ -177,8 +177,17 @@ compare_semver() {
 
 check_unpushed_local_commits() {
     local ahead_count
-    ahead_count="$(git -C "${VAULT_ROOT}" rev-list --count HEAD --not --remotes=origin --tags 2>/dev/null || echo 0)"
-    if [[ "${ahead_count}" =~ ^[0-9]+$ ]] && (( ahead_count > 0 )); then
+    if ! ahead_count="$(git -C "${VAULT_ROOT}" rev-list --count HEAD --not --remotes=origin --tags 2>&1)"; then
+        echo "Error: Failed to verify unpushed local commits via 'git rev-list': ${ahead_count}" >&2
+        echo "Refusing to detach HEAD without confirming no local commits would be hidden." >&2
+        exit 1
+    fi
+    if [[ ! "${ahead_count}" =~ ^[0-9]+$ ]]; then
+        echo "Error: Unexpected output from 'git rev-list': ${ahead_count}" >&2
+        echo "Refusing to detach HEAD without confirming no local commits would be hidden." >&2
+        exit 1
+    fi
+    if (( ahead_count > 0 )); then
         echo "Error: ${ahead_count} local commit(s) exist on HEAD that are not on origin or any release tag." >&2
         echo "Detaching to a release tag would hide those local commits (for example, Private Sync Mode 'brain snapshot' commits)." >&2
         echo "Push or branch your local commits first, or merge updates manually via git." >&2
@@ -412,6 +421,10 @@ else
         TARGET_COMMIT="$(git -C "${VAULT_ROOT}" rev-parse --verify "${TARGET_TAG}^{commit}")"
         if [[ "${OLD_HEAD}" == "${TARGET_COMMIT}" ]]; then
             echo "Already on latest compatible release: ${TARGET_TAG} (${TARGET_COMMIT:0:7})."
+        elif git -C "${VAULT_ROOT}" merge-base --is-ancestor "${TARGET_COMMIT}" "${OLD_HEAD}" 2>/dev/null; then
+            echo "Error: Current HEAD (${OLD_HEAD:0:7}) is already ahead of release ${TARGET_TAG} (${TARGET_COMMIT:0:7})." >&2
+            echo "Refusing to downgrade automatically. Pass '--ref ${TARGET_TAG}' to switch to the release explicitly, or '--ref main' to stay on main." >&2
+            exit 1
         else
             git -C "${VAULT_ROOT}" switch --detach "${TARGET_TAG}"
             echo "Checked out release ${TARGET_TAG} (detached HEAD)."

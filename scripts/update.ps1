@@ -161,11 +161,12 @@ function Assert-NoUnpushedLocalCommits {
     param([string]$GitExe)
 
     $revCheck = Invoke-QuietCheck -FilePath $GitExe -Arguments @("-C", $VaultRoot, "rev-list", "--count", "HEAD", "--not", "--remotes=origin", "--tags")
-    if ($revCheck.ExitCode -eq 0 -and ($revCheck.Output -match '^[0-9]+$')) {
-        $aheadCount = [int]$revCheck.Output
-        if ($aheadCount -gt 0) {
-            throw "$aheadCount local commit(s) exist on HEAD that are not on origin or any release tag. Detaching to a release tag would hide those local commits (for example, Private Sync Mode 'brain snapshot' commits). Push or branch your local commits first, or merge updates manually via git."
-        }
+    if ($revCheck.ExitCode -ne 0 -or (-not ($revCheck.Output -match '^[0-9]+$'))) {
+        throw "Failed to verify unpushed local commits via 'git rev-list' (exit code $($revCheck.ExitCode)): $($revCheck.Output). Refusing to detach HEAD without confirming no local commits would be hidden."
+    }
+    $aheadCount = [int]$revCheck.Output
+    if ($aheadCount -gt 0) {
+        throw "$aheadCount local commit(s) exist on HEAD that are not on origin or any release tag. Detaching to a release tag would hide those local commits (for example, Private Sync Mode 'brain snapshot' commits). Push or branch your local commits first, or merge updates manually via git."
     }
 }
 
@@ -524,6 +525,10 @@ if ($DryRun) {
         if ($OldHead -eq $targetCommit) {
             Write-Host "Already on latest compatible release: $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))))."
         } else {
+            $aheadCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "merge-base", "--is-ancestor", $targetCommit, $OldHead)
+            if ($aheadCheck.ExitCode -eq 0) {
+                throw "Current HEAD ($($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))) is already ahead of release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length)))). Refusing to downgrade automatically. Pass '-Ref $targetTag' to switch to the release explicitly, or '-Ref main' to stay on main."
+            }
             & git -C $VaultRoot switch --detach $targetTag
             if ($LASTEXITCODE -ne 0) {
                 throw "git switch --detach $targetTag failed (exit code $LASTEXITCODE)."

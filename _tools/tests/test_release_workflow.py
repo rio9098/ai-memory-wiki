@@ -281,6 +281,72 @@ def test_release_workflow_yaml_structure_and_pinning() -> None:
                 found_gh_release = True
     assert found_gh_release, "publish job must invoke 'gh release create'"
 
+    # Verify job must check out full history, fetch origin main, and run verify_release.py
+    # WITHOUT --skip-git-ancestor or --skip-uv-lock-check.
+    verify_steps = jobs["verify"].get("steps", [])
+    checkout_steps = [s for s in verify_steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert checkout_steps and checkout_steps[0].get("with", {}).get("fetch-depth") == 0
+    verify_runs = "\n".join(s.get("run", "") for s in verify_steps)
+    assert "git fetch" in verify_runs and "main" in verify_runs
+    assert "scripts/verify_release.py" in verify_runs
+    assert "--skip-git-ancestor" not in verify_runs
+    assert "--skip-uv-lock-check" not in verify_runs
+
+
+def test_verify_release_uv_lock_check_rejects_stale_lock(tmp_path: Path) -> None:
+    import shutil
+
+    uv_exe = shutil.which("uv")
+    assert uv_exe is not None, "uv must be available on PATH in test environment"
+
+    tools_dir = tmp_path / "_tools"
+    tools_dir.mkdir(parents=True)
+    pyproject = tools_dir / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "brain-wiki"\nversion = "1.0.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [1.0.0] - 2026-12-26\n\n- Initial release.\n\n"
+        "## [1.0.1] - 2026-12-27\n\n- Patch release.\n",
+        encoding="utf-8",
+    )
+
+    # Generate a real uv.lock matching 1.0.0 (zero external deps, works offline).
+    lock_ok = subprocess.run(
+        [uv_exe, "lock", "--offline", "--directory", str(tools_dir)],
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    assert lock_ok.returncode == 0, f"{lock_ok.stdout}\n{lock_ok.stderr}"
+
+    # Clean uv.lock for v1.0.0 -> passes
+    clean_res = _run_verify(
+        "--tag",
+        "v1.0.0",
+        "--repo-root",
+        str(tmp_path),
+        "--skip-git-ancestor",
+    )
+    assert clean_res.returncode == 0, f"{clean_res.stdout}\n{clean_res.stderr}"
+
+    # Bump pyproject.toml to 1.0.1 WITHOUT updating uv.lock -> must fail non-zero
+    pyproject.write_text(
+        '[project]\nname = "brain-wiki"\nversion = "1.0.1"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    stale_res = _run_verify(
+        "--tag",
+        "v1.0.1",
+        "--repo-root",
+        str(tmp_path),
+        "--skip-git-ancestor",
+    )
+    assert stale_res.returncode != 0
+    assert "uv lock" in (stale_res.stdout + stale_res.stderr).lower()
+
 
 def test_repo_release_metadata_is_consistent() -> None:
     import tomllib

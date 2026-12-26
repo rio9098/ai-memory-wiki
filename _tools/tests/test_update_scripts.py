@@ -422,9 +422,28 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
     assert "--ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
-    # 8. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
-    back_main = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
-    assert back_main.returncode == 0
+    # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
+    #    plain update must NOT silently downgrade back to v2.0.0.
+    back_main_pre = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
+    assert back_main_pre.returncode == 0
+    (seed / "README.md").write_text("# post-v2.0.0 unreleased\n", encoding="utf-8")
+    (seed / "_tools" / "pyproject.toml").write_text(
+        '[project]\nname = "brain-wiki"\nversion = "2.0.0"\n',
+        encoding="utf-8",
+    )
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "feat: post-v2.0.0 unreleased commit")
+    _git(seed, "push", "origin", "main")
+    up_main = run_sh("--ref", "main", "--skip-connect", "--skip-doctor")
+    assert up_main.returncode == 0
+    unreleased_head = _git(clone, "rev-parse", "HEAD")
+
+    no_silent_revert = run_sh("--skip-connect", "--skip-doctor")
+    assert no_silent_revert.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "--ref" in (no_silent_revert.stdout + no_silent_revert.stderr)
+
+    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
     (clone / "local-note.md").write_text("# personal snapshot\n", encoding="utf-8")
     _git(clone, "add", "local-note.md")
     _git(clone, "commit", "-m", "snapshot: personal notes")
@@ -439,6 +458,47 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert blocked_tag.returncode != 0
     assert _git(clone, "rev-parse", "HEAD") == local_head
     assert "local commit" in (blocked_tag.stdout + blocked_tag.stderr).lower()
+
+    # 10. Local-commit safety guard must fail CLOSED if `git rev-list` fails.
+    _git(clone, "reset", "--hard", unreleased_head)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fail_git_dir = tmp_path / "fail-git-sh"
+    fail_git_dir.mkdir()
+    real_git_posix = Path(real_git).as_posix()
+    fail_git_sh = fail_git_dir / "git"
+    fail_git_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == "rev-list" ]]; then\n'
+        '    echo "fatal: simulated rev-list failure" >&2\n'
+        '    exit 128\n'
+        '  fi\n'
+        'done\n'
+        f'exec "{real_git_posix}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    if os.name != "nt":
+        os.chmod(fail_git_sh, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    fail_closed = subprocess.run(
+        [
+            bash_exe,
+            "-c",
+            f'FAIL_DIR="$(cd "{fail_git_dir.as_posix()}" && pwd)"; '
+            f'export PATH="${{FAIL_DIR}}:$PATH"; '
+            f'bash "{(clone / "scripts" / "update.sh").as_posix()}" '
+            "--ref v1.10.1 --skip-connect --skip-doctor",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    assert fail_closed.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "rev-list" in (fail_closed.stdout + fail_closed.stderr).lower()
 
 
 def test_update_ps1_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -> None:
@@ -661,9 +721,28 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
     assert "-Ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
-    # 8. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
-    back_main = run_ps("-Ref", "main", "-SkipConnect", "-SkipDoctor")
-    assert back_main.returncode == 0
+    # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
+    #    plain update must NOT silently downgrade back to v2.0.0.
+    back_main_pre = run_ps("-Ref", "main", "-SkipConnect", "-SkipDoctor")
+    assert back_main_pre.returncode == 0
+    (seed / "README.md").write_text("# post-v2.0.0 unreleased\n", encoding="utf-8")
+    (seed / "_tools" / "pyproject.toml").write_text(
+        '[project]\nname = "brain-wiki"\nversion = "2.0.0"\n',
+        encoding="utf-8",
+    )
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "feat: post-v2.0.0 unreleased commit")
+    _git(seed, "push", "origin", "main")
+    up_main = run_ps("-Ref", "main", "-SkipConnect", "-SkipDoctor")
+    assert up_main.returncode == 0
+    unreleased_head = _git(clone, "rev-parse", "HEAD")
+
+    no_silent_revert = run_ps("-SkipConnect", "-SkipDoctor")
+    assert no_silent_revert.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "-Ref" in (no_silent_revert.stdout + no_silent_revert.stderr)
+
+    # 9. Local-commit safety guard (Private Sync Mode / brain snapshot): refuse to detach.
     (clone / "local-note.md").write_text("# personal snapshot\n", encoding="utf-8")
     _git(clone, "add", "local-note.md")
     _git(clone, "commit", "-m", "snapshot: personal notes")
@@ -678,3 +757,50 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert blocked_tag.returncode != 0
     assert _git(clone, "rev-parse", "HEAD") == local_head
     assert "local commit" in (blocked_tag.stdout + blocked_tag.stderr).lower()
+
+    # 10. Local-commit safety guard must fail CLOSED if `git rev-list` fails.
+    _git(clone, "reset", "--hard", unreleased_head)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fail_git_dir = tmp_path / "fail-git-ps"
+    fail_git_dir.mkdir()
+    fail_git_py = fail_git_dir / "fail_git.py"
+    fail_git_py.write_text(
+        "import subprocess, sys\n"
+        "if 'rev-list' in sys.argv[1:]:\n"
+        "    sys.stderr.write('fatal: simulated rev-list failure\\n')\n"
+        "    raise SystemExit(128)\n"
+        f"raise SystemExit(subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode)\n",
+        encoding="utf-8",
+    )
+    (fail_git_dir / "git.cmd").write_text(
+        "@echo off\r\n"
+        f'"{sys.executable}" "{fail_git_py}" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n",
+        encoding="ascii",
+    )
+    fail_env = env.copy()
+    fail_env["PATH"] = f"{fail_git_dir};{fail_env['PATH']}"
+    fail_closed = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(clone / "scripts" / "update.ps1"),
+            "-Ref",
+            "v1.10.1",
+            "-SkipConnect",
+            "-SkipDoctor",
+        ],
+        env=fail_env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    assert fail_closed.returncode != 0
+    assert _git(clone, "rev-parse", "HEAD") == unreleased_head
+    assert "rev-list" in (fail_closed.stdout + fail_closed.stderr).lower()
