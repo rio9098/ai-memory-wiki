@@ -280,3 +280,36 @@ def test_release_workflow_yaml_structure_and_pinning() -> None:
             if job_name == "publish" and "gh release create" in step.get("run", ""):
                 found_gh_release = True
     assert found_gh_release, "publish job must invoke 'gh release create'"
+
+
+def test_repo_release_metadata_is_consistent() -> None:
+    import tomllib
+
+    changelog = REPO_ROOT / "CHANGELOG.md"
+    releasing = REPO_ROOT / "RELEASING.md"
+    readme = REPO_ROOT / "README.md"
+    pyproject = REPO_ROOT / "_tools" / "pyproject.toml"
+
+    assert changelog.is_file(), "CHANGELOG.md must exist at repo root"
+    assert releasing.is_file(), "RELEASING.md must exist at repo root"
+
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    version = data["project"]["version"]
+    assert version == "1.0.0", f"Expected initial release version 1.0.0, got {version}"
+
+    proc = _run_verify(
+        "--tag",
+        f"v{version}",
+        "--repo-root",
+        str(REPO_ROOT),
+        "--skip-git-ancestor",
+        "--skip-uv-lock-check",
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "is_prerelease=false" in proc.stdout
+
+    readme_text = readme.read_text(encoding="utf-8")
+    assert "img.shields.io/github/v/release/rio9098/ai-memory-wiki" in readme_text
+    assert f"--branch v{version}" in readme_text
+    assert "Watch" in readme_text and "Releases" in readme_text
+

@@ -360,32 +360,33 @@ Run commands via `uv run --directory _tools brain <command>` (or activate `_tool
 
 ### Updating an Existing Installation
 
-To pull new updates smoothly without overwriting `.env` or personal vault notes, run the cross-platform update script from your cloned repository root:
+To upgrade to a new version smoothly without overwriting `.env` or personal vault notes, run the cross-platform update script from your cloned repository root (click **Watch → Custom → Releases** on GitHub to get notified when new versions ship):
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell) — upgrade to latest compatible release within current major version
 powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
 
-# Preview without making changes, or pin to a release tag
+# Preview without making changes, or target a specific release version (or rollback)
 powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -DryRun
-powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -Ref v0.2.0
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -Ref v1.1.0
 ```
 
 ```bash
-# macOS & Linux
+# macOS & Linux — upgrade to latest compatible release within current major version
 ./scripts/update.sh
 
-# Preview without making changes, or pin to a release tag
+# Preview without making changes, or target a specific release version (or rollback)
 ./scripts/update.sh --dry-run
-./scripts/update.sh --ref v0.2.0
+./scripts/update.sh --ref v1.1.0
 ```
 
 What the updater does automatically:
 1. Refuses to overwrite uncommitted tracked changes (untracked personal notes and `.env` are untouched; if Obsidian locally edited `.obsidian/app.json` or `.obsidian/graph.json`, it prints the exact command to clear or stash them).
-2. Fetches tags and fast-forwards the current branch (`git pull --ff-only`), or switches to the requested `--ref` / `-Ref` branch or release tag (`git switch --detach` for tags — pass `--ref main` / `-Ref main` later to return to `main` before running a plain update).
-3. Verifies `_tools/.venv` directly against `_tools/uv.lock` (`uv sync --locked --check`) and runs `uv sync --locked` whenever the environment is missing or outdated — even after a manual `git pull` or previously failed sync (on Windows, it stops running vault-scoped `brain-mcp` processes first and prints which agent host(s) were affected).
-4. Idempotently refreshes `brain connect --auto` and `brain connect hermes` unless `--skip-connect` / `-SkipConnect` is passed (all generated MCP/hook commands pass `--no-sync` and launch `python -m brain_wiki.mcp_server` so running agents do not race on `.venv` locks).
-5. Runs `brain doctor` and reminds you to restart/reload open AI agents.
+2. Refuses to detach to a release tag if `HEAD` has unpushed local commits (for example, Private Sync Mode `brain snapshot` commits) so committed personal notes are never hidden.
+3. Fetches tags (`git fetch --tags origin`) and upgrades to the latest stable `vX.Y.Z` release tag within your current major version via `git switch --detach <tag>` (detached HEAD is the normal steady state for tagged installs). If a newer breaking major release exists (e.g., `v2.0.0`), it prints a warning and requires explicit `--ref v2.0.0` / `-Ref v2.0.0`. Explicit `--ref <tag>` supports major upgrades, prereleases, and rollbacks; explicit `--ref main` / `-Ref main` tracks the development branch for contributors.
+4. Verifies `_tools/.venv` directly against `_tools/uv.lock` (`uv sync --locked --check`) and runs `uv sync --locked` whenever the environment is missing or outdated — even after a manual checkout or previously failed sync (on Windows, it stops running vault-scoped `brain-mcp` processes first and prints which agent host(s) were affected).
+5. Idempotently refreshes `brain connect --auto` and `brain connect hermes` unless `--skip-connect` / `-SkipConnect` is passed (all generated MCP/hook commands pass `--no-sync` and launch `python -m brain_wiki.mcp_server` so running agents do not race on `.venv` locks).
+6. Runs `brain doctor` and reminds you to restart/reload open AI agents.
 
 ### Verifying Everything Is Running (Wiki, MCP, LLM & Agents)
 

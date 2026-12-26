@@ -1,6 +1,10 @@
 # AI Memory Wiki (Shared Multi-Agent Second Brain Template)
 
+[![Latest Release](https://img.shields.io/github/v/release/rio9098/ai-memory-wiki)](https://github.com/rio9098/ai-memory-wiki/releases)
+
 A local-first, cross-platform (**Windows, macOS, Linux**) **Obsidian + Graphify + MCP** shared memory wiki template designed so multiple AI coding agents (**Claude Code, Antigravity, Kilo Code, Hermes**, plus **Cursor, Codex, OpenCode, Windsurf**, or any future MCP agent) share one persistent lifelong brain.
+
+> **Stay notified of updates:** Click **Watch → Custom → Releases** at the top of this GitHub repository to be alerted whenever a new version ships. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release and [RELEASING.md](RELEASING.md) for the versioning policy.
 
 - **Obsidian Markdown is the memory** (`active/`, `tasks/`, `projects/`, `knowledge/`, immutable `raw/`) — plain files you own for life.
 - **Template Mode by default:** Personal `.md` memory notes and generated indexes are gitignored so this repository stays a clean, reusable setup template for any machine. (To sync personal notes across machines via a **private** Git repo, see [SETUP.md](SETUP.md#5-machine-migration--multi-machine-git-workflow).)
@@ -9,18 +13,18 @@ A local-first, cross-platform (**Windows, macOS, Linux**) **Obsidian + Graphify 
 
 ## Quick Setup (Any Machine)
 
-Clone the repository and run the idempotent bootstrap script for your OS:
+Clone the latest release tag (check the [Releases page](https://github.com/rio9098/ai-memory-wiki/releases) for the newest version) and run the idempotent bootstrap script for your OS:
 
 ### Windows (PowerShell)
 ```powershell
-git clone https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
+git clone --branch v1.0.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
 cd ai-memory-wiki
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
 ### macOS & Linux
 ```bash
-git clone https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
+git clone --branch v1.0.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
 cd ai-memory-wiki
 ./scripts/setup.sh
 ```
@@ -31,19 +35,27 @@ Then open the `ai-memory-wiki` folder as a vault in **Obsidian** and restart you
 
 ## Updating an Existing Installation
 
-Pull updates, sync dependencies only when needed (safely handling Windows MCP locks), refresh connectors/hooks when changed, and verify with `brain doctor` in one command without touching `.env` or your personal notes:
+Upgrade by release version, sync dependencies only when needed (safely handling Windows MCP locks), refresh connectors/hooks, and verify with `brain doctor` in one command without touching `.env` or your personal notes:
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell) — upgrades to the latest compatible release tag (e.g. v1.0.0 -> v1.1.0)
 powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
+
+# Or install/upgrade/roll back to a specific version explicitly
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -Ref v1.1.0
 ```
 
 ```bash
-# macOS & Linux
+# macOS & Linux — upgrades to the latest compatible release tag (e.g. v1.0.0 -> v1.1.0)
 ./scripts/update.sh
+
+# Or install/upgrade/roll back to a specific version explicitly
+./scripts/update.sh --ref v1.1.0
 ```
 
-Both scripts support `--dry-run` / `-DryRun`, `--ref <tag|branch>` / `-Ref <tag|branch>`, `--force-sync` / `-ForceSync`, `--skip-connect` / `-SkipConnect`, and `--skip-doctor` / `-SkipDoctor`. Checking out a release tag via `--ref` / `-Ref` enters detached HEAD; pass `--ref main` / `-Ref main` later to return to `main`.
+- **Version-first by default:** Running `update` without `--ref` / `-Ref` checks out the latest stable `vX.Y.Z` release within your current major version (detached HEAD is the normal state for tagged installs). If a breaking major release (e.g., `v2.0.0`) is available, the updater warns you and requires an explicit `--ref v2.0.0` / `-Ref v2.0.0` after you review the release notes.
+- **Safe for Private Sync Mode:** Before detaching to a release tag, the updater refuses if unpushed local commits exist (such as `brain snapshot` commits) so committed personal notes are never hidden.
+- **Additional flags:** `--dry-run` / `-DryRun`, `--ref <tag|branch>` / `-Ref <tag|branch>` (pass `--ref main` / `-Ref main` only if you intentionally want to track the development branch), `--force-sync` / `-ForceSync`, `--skip-connect` / `-SkipConnect`, and `--skip-doctor` / `-SkipDoctor`.
 
 ## Vault Layout
 
@@ -57,7 +69,9 @@ ai-memory-wiki/
 ├── _index/           # Auto-generated navigation & Graphify outputs (gitignored)
 ├── _schema/          # BRAIN_PROTOCOL.md, agents.yaml, note templates
 ├── _tools/           # Python 3.12+ package (brain-mcp + brain CLI, managed via uv)
-├── scripts/          # Cross-platform bootstrap scripts (setup.ps1, setup.sh)
+├── scripts/          # Cross-platform bootstrap, updater & release validation scripts
+├── CHANGELOG.md      # Version history (Keep a Changelog)
+├── RELEASING.md      # Semantic Versioning rules & release runbook
 └── SETUP.md          # Complete prerequisites, tech stack, manual steps & troubleshooting
 ```
 
