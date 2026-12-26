@@ -411,15 +411,18 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert rollback.returncode == 0, f"{rollback.stdout}\n{rollback.stderr}"
     assert _git(clone, "rev-parse", "HEAD") == sha_1101
 
-    # 7. No silent downgrade when on prerelease ahead of latest stable tag.
-    sha_210rc1 = publish_tag("2.1.0rc1", "v2.1.0-rc.1")
-    to_rc = run_sh("--ref", "v2.1.0-rc.1", "--skip-connect", "--skip-doctor")
+    # 7. No silent downgrade when on prerelease ahead of latest stable tag,
+    #    and SemVer prerelease numeric ordering (rc.10 > rc.2).
+    sha_210rc10 = publish_tag("2.1.0rc10", "v2.1.0-rc.10")
+    to_rc = run_sh("--ref", "v2.1.0-rc.10", "--skip-connect", "--skip-doctor")
     assert to_rc.returncode == 0, f"{to_rc.stdout}\n{to_rc.stderr}"
-    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    _git(clone, "tag", "v2.1.0-rc.2")
 
     no_downgrade = run_sh("--skip-connect", "--skip-doctor")
     assert no_downgrade.returncode != 0
-    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    assert "v2.1.0-rc.10" in (no_downgrade.stdout + no_downgrade.stderr)
     assert "--ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
     # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
@@ -499,6 +502,42 @@ def test_update_sh_semver_release_flow(tmp_path: Path) -> None:
     assert fail_closed.returncode != 0
     assert _git(clone, "rev-parse", "HEAD") == unreleased_head
     assert "rev-list" in (fail_closed.stdout + fail_closed.stderr).lower()
+
+    # 11. Benign git stderr warning during `rev-list` must NOT trip the guard when exit code is 0.
+    warn_git_dir = tmp_path / "warn-git-sh"
+    warn_git_dir.mkdir()
+    warn_git_sh = warn_git_dir / "git"
+    warn_git_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == "rev-list" ]]; then\n'
+        '    echo "warning: simulated git advice on stderr" >&2\n'
+        '    break\n'
+        '  fi\n'
+        'done\n'
+        f'exec "{real_git_posix}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    if os.name != "nt":
+        os.chmod(warn_git_sh, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    warn_ok = subprocess.run(
+        [
+            bash_exe,
+            "-c",
+            f'WARN_DIR="$(cd "{warn_git_dir.as_posix()}" && pwd)"; '
+            f'export PATH="${{WARN_DIR}}:$PATH"; '
+            f'bash "{(clone / "scripts" / "update.sh").as_posix()}" '
+            "--ref v1.10.1 --skip-connect --skip-doctor",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    assert warn_ok.returncode == 0, f"{warn_ok.stdout}\n{warn_ok.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1101
 
 
 def test_update_ps1_end_to_end_safety_venv_check_and_tag_switch(tmp_path: Path) -> None:
@@ -710,15 +749,18 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert rollback.returncode == 0, f"{rollback.stdout}\n{rollback.stderr}"
     assert _git(clone, "rev-parse", "HEAD") == sha_1101
 
-    # 7. No silent downgrade when on prerelease ahead of latest stable tag.
-    sha_210rc1 = publish_tag("2.1.0rc1", "v2.1.0-rc.1")
-    to_rc = run_ps("-Ref", "v2.1.0-rc.1", "-SkipConnect", "-SkipDoctor")
+    # 7. No silent downgrade when on prerelease ahead of latest stable tag,
+    #    and SemVer prerelease numeric ordering (rc.10 > rc.2).
+    sha_210rc10 = publish_tag("2.1.0rc10", "v2.1.0-rc.10")
+    to_rc = run_ps("-Ref", "v2.1.0-rc.10", "-SkipConnect", "-SkipDoctor")
     assert to_rc.returncode == 0, f"{to_rc.stdout}\n{to_rc.stderr}"
-    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    _git(clone, "tag", "v2.1.0-rc.2")
 
     no_downgrade = run_ps("-SkipConnect", "-SkipDoctor")
     assert no_downgrade.returncode != 0
-    assert _git(clone, "rev-parse", "HEAD") == sha_210rc1
+    assert _git(clone, "rev-parse", "HEAD") == sha_210rc10
+    assert "v2.1.0-rc.10" in (no_downgrade.stdout + no_downgrade.stderr)
     assert "-Ref" in (no_downgrade.stdout + no_downgrade.stderr)
 
     # 8. Unreleased commit on main after latest stable tag (pyproject.toml unchanged):
@@ -804,3 +846,46 @@ def test_update_ps1_semver_release_flow(tmp_path: Path) -> None:
     assert fail_closed.returncode != 0
     assert _git(clone, "rev-parse", "HEAD") == unreleased_head
     assert "rev-list" in (fail_closed.stdout + fail_closed.stderr).lower()
+
+    # 11. Benign git stderr warning during `rev-list` must NOT trip the guard when exit code is 0.
+    warn_git_dir = tmp_path / "warn-git-ps"
+    warn_git_dir.mkdir()
+    warn_git_py = warn_git_dir / "warn_git.py"
+    warn_git_py.write_text(
+        "import subprocess, sys\n"
+        "args = [a.replace('{commit}', '^{commit}') if ('{commit}' in a and '^{commit}' not in a) else a for a in sys.argv[1:]]\n"
+        "if 'rev-list' in args:\n"
+        "    sys.stderr.write('warning: simulated git advice on stderr\\n')\n"
+        f"raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)\n",
+        encoding="utf-8",
+    )
+    (warn_git_dir / "git.cmd").write_text(
+        "@echo off\r\n"
+        f'"{sys.executable}" "{warn_git_py}" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n",
+        encoding="ascii",
+    )
+    warn_env = env.copy()
+    warn_env["PATH"] = f"{warn_git_dir};{warn_env['PATH']}"
+    warn_ok = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(clone / "scripts" / "update.ps1"),
+            "-Ref",
+            "v1.10.1",
+            "-SkipConnect",
+            "-SkipDoctor",
+        ],
+        env=warn_env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    assert warn_ok.returncode == 0, f"{warn_ok.stdout}\n{warn_ok.stderr}"
+    assert _git(clone, "rev-parse", "HEAD") == sha_1101

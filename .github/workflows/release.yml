@@ -79,7 +79,19 @@ jobs:
             --skip-git-ancestor \
             --skip-uv-lock-check)"
           echo "${META}"
-          if printf '%s\n' "${META}" | grep -qx "is_prerelease=true"; then
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            if printf '%s\n' "${META}" | grep -qx "is_prerelease=true"; then
+              gh release edit "${TAG}" \
+                --title "${TAG}" \
+                --notes-file "${RUNNER_TEMP}/release-notes.md" \
+                --prerelease
+            else
+              gh release edit "${TAG}" \
+                --title "${TAG}" \
+                --notes-file "${RUNNER_TEMP}/release-notes.md" \
+                --latest
+            fi
+          elif printf '%s\n' "${META}" | grep -qx "is_prerelease=true"; then
             gh release create "${TAG}" \
               --title "${TAG}" \
               --notes-file "${RUNNER_TEMP}/release-notes.md" \

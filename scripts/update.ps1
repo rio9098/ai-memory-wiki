@@ -144,6 +144,41 @@ function Parse-SemVer {
     return $null
 }
 
+function Compare-Prerelease {
+    param(
+        [string]$A,
+        [string]$B
+    )
+
+    if ($A -eq $B) { return 0 }
+    $aParts = @($A -split '\.')
+    $bParts = @($B -split '\.')
+    $maxLen = [Math]::Max($aParts.Count, $bParts.Count)
+
+    for ($i = 0; $i -lt $maxLen; $i++) {
+        if ($i -ge $aParts.Count) { return -1 }
+        if ($i -ge $bParts.Count) { return 1 }
+        $ap = $aParts[$i]
+        $bp = $bParts[$i]
+        if ($ap -eq $bp) { continue }
+
+        $aNum = $ap -match '^[0-9]+$'
+        $bNum = $bp -match '^[0-9]+$'
+        if ($aNum -and $bNum) {
+            $ai = [int64]$ap
+            $bi = [int64]$bp
+            if ($ai -ne $bi) { return $(if ($ai -gt $bi) { 1 } else { -1 }) }
+        } elseif ($aNum) {
+            return -1
+        } elseif ($bNum) {
+            return 1
+        } else {
+            return [System.StringComparer]::Ordinal.Compare($ap, $bp)
+        }
+    }
+    return 0
+}
+
 function Compare-SemVer {
     param(
         [PSCustomObject]$A,
@@ -154,17 +189,32 @@ function Compare-SemVer {
     if ($A.Minor -ne $B.Minor) { return $(if ($A.Minor -gt $B.Minor) { 1 } else { -1 }) }
     if ($A.Patch -ne $B.Patch) { return $(if ($A.Patch -gt $B.Patch) { 1 } else { -1 }) }
     if ($A.IsStable -ne $B.IsStable) { return $(if ($A.IsStable) { 1 } else { -1 }) }
-    return [System.StringComparer]::Ordinal.Compare($A.Prerelease, $B.Prerelease)
+    return (Compare-Prerelease -A $A.Prerelease -B $B.Prerelease)
 }
 
 function Assert-NoUnpushedLocalCommits {
     param([string]$GitExe)
 
-    $revCheck = Invoke-QuietCheck -FilePath $GitExe -Arguments @("-C", $VaultRoot, "rev-list", "--count", "HEAD", "--not", "--remotes=origin", "--tags")
-    if ($revCheck.ExitCode -ne 0 -or (-not ($revCheck.Output -match '^[0-9]+$'))) {
-        throw "Failed to verify unpushed local commits via 'git rev-list' (exit code $($revCheck.ExitCode)): $($revCheck.Output). Refusing to detach HEAD without confirming no local commits would be hidden."
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $stdoutLines = & $GitExe -C $VaultRoot rev-list --count HEAD --not --remotes=origin --tags 2>$errFile
+        $exitCode = $LASTEXITCODE
+        $stderrText = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+    } finally {
+        $ErrorActionPreference = $prevEap
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
     }
-    $aheadCount = [int]$revCheck.Output
+
+    $stdoutText = (@($stdoutLines) -join "`n").Trim()
+    $stderrClean = if ($stderrText) { $stderrText.Trim() } else { "" }
+
+    if ($exitCode -ne 0 -or (-not ($stdoutText -match '^[0-9]+$'))) {
+        $detail = if ($stderrClean) { $stderrClean } else { $stdoutText }
+        throw "Failed to verify unpushed local commits via 'git rev-list' (exit code $exitCode): $detail. Refusing to detach HEAD without confirming no local commits would be hidden."
+    }
+    $aheadCount = [int]$stdoutText
     if ($aheadCount -gt 0) {
         throw "$aheadCount local commit(s) exist on HEAD that are not on origin or any release tag. Detaching to a release tag would hide those local commits (for example, Private Sync Mode 'brain snapshot' commits). Push or branch your local commits first, or merge updates manually via git."
     }

@@ -143,6 +143,66 @@ parse_semver() {
     return 1
 }
 
+# Compare two dot-separated SemVer prerelease strings (SemVer 2.0.0 section 11.4).
+# Sets SV_CMP to -1, 0, or 1 using C-locale lexical comparison for non-numeric tokens.
+compare_prerelease() {
+    local a_pre="$1" b_pre="$2"
+    if [[ "${a_pre}" == "${b_pre}" ]]; then
+        SV_CMP=0
+        return 0
+    fi
+    local IFS='.'
+    local -a a_parts b_parts
+    read -r -a a_parts <<< "${a_pre}"
+    read -r -a b_parts <<< "${b_pre}"
+
+    local a_len="${#a_parts[@]}" b_len="${#b_parts[@]}"
+    local max_len="${a_len}"
+    if (( b_len > max_len )); then
+        max_len="${b_len}"
+    fi
+
+    local i=0
+    while (( i < max_len )); do
+        if (( i >= a_len )); then
+            SV_CMP=-1
+            return 0
+        fi
+        if (( i >= b_len )); then
+            SV_CMP=1
+            return 0
+        fi
+        local ap="${a_parts[i]}" bp="${b_parts[i]}"
+        if [[ "${ap}" != "${bp}" ]]; then
+            local a_num=0 b_num=0
+            [[ "${ap}" =~ ^[0-9]+$ ]] && a_num=1
+            [[ "${bp}" =~ ^[0-9]+$ ]] && b_num=1
+            if (( a_num == 1 && b_num == 1 )); then
+                local ai=$((10#${ap})) bi=$((10#${bp}))
+                if (( ai != bi )); then
+                    SV_CMP=$(( ai > bi ? 1 : -1 ))
+                    return 0
+                fi
+            elif (( a_num == 1 && b_num == 0 )); then
+                SV_CMP=-1
+                return 0
+            elif (( a_num == 0 && b_num == 1 )); then
+                SV_CMP=1
+                return 0
+            else
+                if LC_ALL=C bash -c '[[ "$1" > "$2" ]]' _ "${ap}" "${bp}"; then
+                    SV_CMP=1
+                else
+                    SV_CMP=-1
+                fi
+                return 0
+            fi
+        fi
+        i=$((i + 1))
+    done
+    SV_CMP=0
+}
+
 # Compare two SemVer strings; sets SV_CMP to -1, 0, or 1.
 compare_semver() {
     parse_semver "$1" || return 1
@@ -166,22 +226,22 @@ compare_semver() {
         SV_CMP=$(( a_st > b_st ? 1 : -1 ))
         return 0
     fi
-    if [[ "${a_pre}" == "${b_pre}" ]]; then
-        SV_CMP=0
-    elif [[ "${a_pre}" > "${b_pre}" ]]; then
-        SV_CMP=1
-    else
-        SV_CMP=-1
-    fi
+    compare_prerelease "${a_pre}" "${b_pre}"
 }
 
 check_unpushed_local_commits() {
-    local ahead_count
-    if ! ahead_count="$(git -C "${VAULT_ROOT}" rev-list --count HEAD --not --remotes=origin --tags 2>&1)"; then
-        echo "Error: Failed to verify unpushed local commits via 'git rev-list': ${ahead_count}" >&2
+    local err_file ahead_count err_msg rc=0
+    err_file="$(mktemp)"
+    ahead_count="$(git -C "${VAULT_ROOT}" rev-list --count HEAD --not --remotes=origin --tags 2>"${err_file}")" || rc=$?
+    err_msg="$(cat "${err_file}" 2>/dev/null || true)"
+    rm -f "${err_file}"
+
+    if (( rc != 0 )); then
+        echo "Error: Failed to verify unpushed local commits via 'git rev-list': ${err_msg}" >&2
         echo "Refusing to detach HEAD without confirming no local commits would be hidden." >&2
         exit 1
     fi
+    ahead_count="${ahead_count//$'\r'/}"
     if [[ ! "${ahead_count}" =~ ^[0-9]+$ ]]; then
         echo "Error: Unexpected output from 'git rev-list': ${ahead_count}" >&2
         echo "Refusing to detach HEAD without confirming no local commits would be hidden." >&2

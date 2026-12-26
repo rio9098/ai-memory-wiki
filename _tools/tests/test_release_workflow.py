@@ -280,6 +280,9 @@ def test_release_workflow_yaml_structure_and_pinning() -> None:
             if job_name == "publish" and "gh release create" in step.get("run", ""):
                 found_gh_release = True
     assert found_gh_release, "publish job must invoke 'gh release create'"
+    publish_runs = "\n".join(s.get("run", "") for s in jobs["publish"].get("steps", []))
+    assert "gh release view" in publish_runs, "publish job must check 'gh release view' for idempotent re-runs"
+    assert "gh release edit" in publish_runs, "publish job must update existing release on re-run"
 
     # Verify job must check out full history, fetch origin main, and run verify_release.py
     # WITHOUT --skip-git-ancestor or --skip-uv-lock-check.
@@ -348,6 +351,26 @@ def test_verify_release_uv_lock_check_rejects_stale_lock(tmp_path: Path) -> None
     assert "uv lock" in (stale_res.stdout + stale_res.stderr).lower()
 
 
+def _pep440_to_semver_tag(version: str) -> str:
+    """Convert a PEP 440 version string to its corresponding vMAJOR.MINOR.PATCH tag."""
+    m = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:(a|b|rc)([0-9]+))?", version.strip())
+    assert m is not None, f"Unsupported package version format: {version!r}"
+    base, pre_kind, pre_num = m.groups()
+    if pre_kind is None:
+        return f"v{base}"
+    label = {"a": "alpha", "b": "beta", "rc": "rc"}[pre_kind]
+    return f"v{base}-{label}.{pre_num}"
+
+
+def test_pep440_to_semver_tag_conversion() -> None:
+    assert _pep440_to_semver_tag("1.0.0") == "v1.0.0"
+    assert _pep440_to_semver_tag("1.0.1") == "v1.0.1"
+    assert _pep440_to_semver_tag("2.0.0") == "v2.0.0"
+    assert _pep440_to_semver_tag("1.1.0rc1") == "v1.1.0-rc.1"
+    assert _pep440_to_semver_tag("1.1.0a2") == "v1.1.0-alpha.2"
+    assert _pep440_to_semver_tag("1.1.0b1") == "v1.1.0-beta.1"
+
+
 def test_repo_release_metadata_is_consistent() -> None:
     import tomllib
 
@@ -361,21 +384,22 @@ def test_repo_release_metadata_is_consistent() -> None:
 
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     version = data["project"]["version"]
-    assert version == "1.0.0", f"Expected initial release version 1.0.0, got {version}"
+    tag = _pep440_to_semver_tag(version)
+    expected_pre = "true" if "-" in tag else "false"
 
     proc = _run_verify(
         "--tag",
-        f"v{version}",
+        tag,
         "--repo-root",
         str(REPO_ROOT),
         "--skip-git-ancestor",
         "--skip-uv-lock-check",
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
-    assert "is_prerelease=false" in proc.stdout
+    assert f"is_prerelease={expected_pre}" in proc.stdout
 
     readme_text = readme.read_text(encoding="utf-8")
     assert "img.shields.io/github/v/release/rio9098/ai-memory-wiki" in readme_text
-    assert f"--branch v{version}" in readme_text
+    assert re.search(r"--branch v\d+\.\d+\.\d+", readme_text), "README.md must show a pinned release tag clone"
     assert "Watch" in readme_text and "Releases" in readme_text
 
