@@ -3,7 +3,8 @@
     Safe, idempotent updater for existing ai-memory-wiki installations on Windows.
 
 .DESCRIPTION
-    Pulls updates from Git without overwriting .env or personal vault notes,
+    Defaults to upgrading to the latest compatible stable release tag (vX.Y.Z)
+    without overwriting .env, personal vault notes, or unpushed local commits,
     checks `_tools\.venv` directly against `uv.lock` (`uv sync --locked --check`)
     so missed or previously failed syncs are always repaired (stopping stale
     vault-scoped brain-mcp processes first to avoid Windows file locks),
@@ -11,9 +12,11 @@
     with `brain doctor`.
 
 .PARAMETER Ref
-    Optional Git branch or release tag to update to (for example: v0.2.0 or main).
-    Checking out a tag enters detached HEAD; pass `-Ref main` later to return to main.
-    When omitted, fast-forwards the current branch with `git pull --ff-only`.
+    Optional Git release tag or branch to update to (for example: v1.1.0, v2.0.0, or main).
+    When omitted, upgrades to the latest stable release tag (vX.Y.Z) within your current
+    major version and warns if a newer major release is available.
+    Pass `-Ref v2.0.0` explicitly to cross a major version boundary, `-Ref v1.0.0` to roll
+    back, or `-Ref main` to track the development branch.
 
 .PARAMETER ForceSync
     Run `uv sync --locked` even if `uv sync --locked --check` reports the environment
@@ -35,7 +38,7 @@
     .\scripts\update.ps1 -DryRun
 
 .EXAMPLE
-    .\scripts\update.ps1 -Ref v0.2.0
+    .\scripts\update.ps1 -Ref v1.1.0
 #>
 [CmdletBinding()]
 param(
@@ -56,6 +59,7 @@ if ($Ref -and $Ref.StartsWith("-")) {
 $VaultRoot = Split-Path -Parent $PSScriptRoot
 $ToolsDir = Join-Path $VaultRoot "_tools"
 $VenvDir = Join-Path $ToolsDir ".venv"
+$ReleasesBaseUrl = "https://github.com/rio9098/ai-memory-wiki/releases/tag"
 
 function Write-Step {
     param([string]$Message)
@@ -85,6 +89,249 @@ function Invoke-QuietCheck {
     return [PSCustomObject]@{
         ExitCode = $exitCode
         Output   = (@($output) -join "`n").Trim()
+    }
+}
+
+function Parse-SemVer {
+    param([string]$Raw)
+
+    if (-not $Raw) { return $null }
+    $s = $Raw.Trim()
+    if ($s.StartsWith("v")) {
+        $s = $s.Substring(1)
+    }
+
+    if ($s -match '^([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+        return [PSCustomObject]@{
+            Raw          = "v$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            Major        = [int]$Matches[1]
+            Minor        = [int]$Matches[2]
+            Patch        = [int]$Matches[3]
+            IsStable     = $true
+            Prerelease   = ""
+        }
+    }
+    if ($s -match '^([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9A-Za-z.-]+)$') {
+        return [PSCustomObject]@{
+            Raw          = "v$($Matches[1]).$($Matches[2]).$($Matches[3])-$($Matches[4])"
+            Major        = [int]$Matches[1]
+            Minor        = [int]$Matches[2]
+            Patch        = [int]$Matches[3]
+            IsStable     = $false
+            Prerelease   = $Matches[4]
+        }
+    }
+    if ($s -match '^([0-9]+)\.([0-9]+)\.([0-9]+)(a|b|rc)([0-9]+)$') {
+        $maj = [int]$Matches[1]
+        $min = [int]$Matches[2]
+        $pat = [int]$Matches[3]
+        $kind = $Matches[4]
+        $num = $Matches[5]
+        $preLabel = switch ($kind) {
+            "a" { "alpha.$num" }
+            "b" { "beta.$num" }
+            default { "rc.$num" }
+        }
+        return [PSCustomObject]@{
+            Raw          = "v$maj.$min.$pat-$preLabel"
+            Major        = $maj
+            Minor        = $min
+            Patch        = $pat
+            IsStable     = $false
+            Prerelease   = $preLabel
+        }
+    }
+    return $null
+}
+
+function Compare-Prerelease {
+    param(
+        [string]$A,
+        [string]$B
+    )
+
+    if ($A -eq $B) { return 0 }
+    $aParts = @($A -split '\.')
+    $bParts = @($B -split '\.')
+    $maxLen = [Math]::Max($aParts.Count, $bParts.Count)
+
+    for ($i = 0; $i -lt $maxLen; $i++) {
+        if ($i -ge $aParts.Count) { return -1 }
+        if ($i -ge $bParts.Count) { return 1 }
+        $ap = $aParts[$i]
+        $bp = $bParts[$i]
+        if ($ap -eq $bp) { continue }
+
+        $aNum = $ap -match '^[0-9]+$'
+        $bNum = $bp -match '^[0-9]+$'
+        if ($aNum -and $bNum) {
+            $ai = [int64]$ap
+            $bi = [int64]$bp
+            if ($ai -ne $bi) { return $(if ($ai -gt $bi) { 1 } else { -1 }) }
+        } elseif ($aNum) {
+            return -1
+        } elseif ($bNum) {
+            return 1
+        } else {
+            return [System.StringComparer]::Ordinal.Compare($ap, $bp)
+        }
+    }
+    return 0
+}
+
+function Compare-SemVer {
+    param(
+        [PSCustomObject]$A,
+        [PSCustomObject]$B
+    )
+
+    if ($A.Major -ne $B.Major) { return $(if ($A.Major -gt $B.Major) { 1 } else { -1 }) }
+    if ($A.Minor -ne $B.Minor) { return $(if ($A.Minor -gt $B.Minor) { 1 } else { -1 }) }
+    if ($A.Patch -ne $B.Patch) { return $(if ($A.Patch -gt $B.Patch) { 1 } else { -1 }) }
+    if ($A.IsStable -ne $B.IsStable) { return $(if ($A.IsStable) { 1 } else { -1 }) }
+    return (Compare-Prerelease -A $A.Prerelease -B $B.Prerelease)
+}
+
+function Assert-NoUnpushedLocalCommits {
+    param([string]$GitExe)
+
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $stdoutLines = & $GitExe -C $VaultRoot rev-list --count HEAD --not --remotes=origin --tags 2>$errFile
+        $exitCode = $LASTEXITCODE
+        $stderrText = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+    } finally {
+        $ErrorActionPreference = $prevEap
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $stdoutText = (@($stdoutLines) -join "`n").Trim()
+    $stderrClean = if ($stderrText) { $stderrText.Trim() } else { "" }
+
+    if ($exitCode -ne 0 -or (-not ($stdoutText -match '^[0-9]+$'))) {
+        $detail = if ($stderrClean) { $stderrClean } else { $stdoutText }
+        throw "Failed to verify unpushed local commits via 'git rev-list' (exit code $exitCode): $detail. Refusing to detach HEAD without confirming no local commits would be hidden."
+    }
+    $aheadCount = [int]$stdoutText
+    if ($aheadCount -gt 0) {
+        throw "$aheadCount local commit(s) exist on HEAD that are not on origin or any release tag. Detaching to a release tag would hide those local commits (for example, Private Sync Mode 'brain snapshot' commits). Push or branch your local commits first, or merge updates manually via git."
+    }
+}
+
+function Get-InstalledSemVer {
+    param([string]$GitExe)
+
+    $best = $null
+    $tagCheck = Invoke-QuietCheck -FilePath $GitExe -Arguments @("-C", $VaultRoot, "tag", "--points-at", "HEAD")
+    if ($tagCheck.ExitCode -eq 0 -and $tagCheck.Output) {
+        foreach ($line in ($tagCheck.Output -split "\r?\n")) {
+            $tag = $line.Trim()
+            if (-not $tag -or (-not $tag.StartsWith("v"))) { continue }
+            $parsed = Parse-SemVer -Raw $tag
+            if ($null -ne $parsed) {
+                if (($null -eq $best) -or ((Compare-SemVer -A $parsed -B $best) -gt 0)) {
+                    $best = $parsed
+                }
+            }
+        }
+    }
+    if ($null -ne $best) {
+        return $best
+    }
+
+    $pyprojectPath = Join-Path $ToolsDir "pyproject.toml"
+    if (Test-Path -LiteralPath $pyprojectPath) {
+        $inProject = $false
+        foreach ($line in (Get-Content -LiteralPath $pyprojectPath -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\[([A-Za-z0-9_.-]+)\]') {
+                $inProject = ($Matches[1] -eq "project")
+            } elseif ($inProject -and ($line -match '^\s*version\s*=\s*"([^"]+)"')) {
+                $matchedVer = $Matches[1]
+                $parsed = Parse-SemVer -Raw $matchedVer
+                if ($null -ne $parsed) {
+                    return $parsed
+                }
+            }
+        }
+    }
+
+    return (Parse-SemVer -Raw "0.0.0")
+}
+
+function Resolve-DefaultReleaseTag {
+    param(
+        [string]$GitExe,
+        [PSCustomObject]$Installed,
+        [switch]$AllowNoTags
+    )
+
+    $tagListCheck = Invoke-QuietCheck -FilePath $GitExe -Arguments @("-C", $VaultRoot, "tag", "-l")
+    $overallLatest = $null
+    $v1Latest = $null
+    $sameMajorLatest = $null
+
+    if ($tagListCheck.ExitCode -eq 0 -and $tagListCheck.Output) {
+        foreach ($line in ($tagListCheck.Output -split "\r?\n")) {
+            $tag = $line.Trim()
+            if (-not $tag) { continue }
+            if ($tag -match '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+                $parsed = Parse-SemVer -Raw $tag
+                if ($null -eq $parsed) { continue }
+
+                if (($null -eq $overallLatest) -or ((Compare-SemVer -A $parsed -B $overallLatest) -gt 0)) {
+                    $overallLatest = $parsed
+                }
+                if ($parsed.Major -eq 1) {
+                    if (($null -eq $v1Latest) -or ((Compare-SemVer -A $parsed -B $v1Latest) -gt 0)) {
+                        $v1Latest = $parsed
+                    }
+                }
+                if ($parsed.Major -eq $Installed.Major) {
+                    if (($null -eq $sameMajorLatest) -or ((Compare-SemVer -A $parsed -B $sameMajorLatest) -gt 0)) {
+                        $sameMajorLatest = $parsed
+                    }
+                }
+            }
+        }
+    }
+
+    if ($null -eq $overallLatest) {
+        if ($AllowNoTags) {
+            return [PSCustomObject]@{
+                TargetTag     = ""
+                NewerMajorTag = ""
+            }
+        }
+        throw "No stable release tags (vX.Y.Z) found on origin. Pass '-Ref main' if you want to track the development branch instead."
+    }
+
+    $target = $null
+    if ($Installed.Major -eq 0) {
+        if ($null -ne $v1Latest) {
+            $target = $v1Latest
+        } else {
+            $target = $overallLatest
+        }
+    } elseif ($null -ne $sameMajorLatest) {
+        $target = $sameMajorLatest
+    } else {
+        $target = $overallLatest
+    }
+
+    if ((Compare-SemVer -A $Installed -B $target) -gt 0) {
+        throw "Installed version ($($Installed.Raw)) is newer than target stable release ($($target.Raw)). Refusing to downgrade automatically. Pass '-Ref $($target.Raw)' explicitly if you want to switch."
+    }
+
+    $newerMajorTag = ""
+    if ($overallLatest.Major -gt $target.Major) {
+        $newerMajorTag = $overallLatest.Raw
+    }
+
+    return [PSCustomObject]@{
+        TargetTag     = $target.Raw
+        NewerMajorTag = $newerMajorTag
     }
 }
 
@@ -266,24 +513,59 @@ $branchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $Va
 if (($branchCheck.ExitCode -eq 0) -and $branchCheck.Output) {
     $CurrentBranch = $branchCheck.Output
 }
+$InstalledSemVer = Get-InstalledSemVer -GitExe $gitCmd.Source
 
-if ((-not $Ref) -and (-not $CurrentBranch)) {
-    throw "Repository is in detached HEAD state. Run '.\scripts\update.ps1 -Ref main' (or 'git switch main') to return to a branch, or pass -Ref <branch-or-tag>."
-}
-
-Write-Host "Current HEAD: $($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))$(if ($CurrentBranch) { " ($CurrentBranch)" } else { " (detached)" })"
+Write-Host "Current HEAD: $($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))$(if ($CurrentBranch) { " ($CurrentBranch, version $($InstalledSemVer.Raw))" } else { " (detached, version $($InstalledSemVer.Raw))" })"
 
 # Step 2: Fetch and update Git repository
 Write-Step "Step 2/6: Fetching and applying Git updates"
 $NewHead = $OldHead
 $ChangedFiles = @()
+$NewerMajorTag = ""
 
 if ($DryRun) {
     Write-Host "[dry-run] Would run: git -C `"$VaultRoot`" fetch --tags origin"
     if ($Ref) {
-        Write-Host "[dry-run] Would switch/update to ref: $Ref"
+        $remoteBranchCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "show-ref", "--verify", "--quiet", "refs/remotes/origin/$Ref")
+        if ($remoteBranchCheck.ExitCode -eq 0) {
+            Write-Host "[dry-run] Would switch/update to development branch: $Ref"
+        } else {
+            Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
+            $commitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "--quiet", "$Ref^{commit}")
+            if ($commitCheck.ExitCode -eq 0) {
+                Write-Host "[dry-run] Would check out version ref '$Ref' (detached HEAD)."
+            } else {
+                Write-Host "[dry-run] Note: Ref '$Ref' is not cached locally yet (tags/refs may not have been fetched from origin); a live run will fetch before checking it out."
+            }
+        }
     } else {
-        Write-Host "[dry-run] Would run: git -C `"$VaultRoot`" pull --ff-only"
+        Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
+        $resolved = Resolve-DefaultReleaseTag -GitExe $gitCmd.Source -Installed $InstalledSemVer -AllowNoTags
+        $targetTag = $resolved.TargetTag
+        $NewerMajorTag = $resolved.NewerMajorTag
+
+        if (-not $targetTag) {
+            Write-Host "[dry-run] Note: No stable release tags (vX.Y.Z) found locally (tags may not have been fetched from origin yet). A live run will fetch tags and check out the latest compatible release."
+        } else {
+            $targetCommitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "$targetTag^{commit}")
+            if ($targetCommitCheck.ExitCode -ne 0 -or (-not $targetCommitCheck.Output)) {
+                throw "Could not resolve commit for release tag '$targetTag'."
+            }
+            $targetCommit = $targetCommitCheck.Output
+            if ($OldHead -eq $targetCommit) {
+                Write-Host "[dry-run] Already on latest local compatible release: $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))))."
+            } else {
+                $aheadCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "merge-base", "--is-ancestor", $targetCommit, $OldHead)
+                if ($aheadCheck.ExitCode -eq 0) {
+                    throw "Current HEAD ($($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))) is already ahead of release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length)))). Refusing to downgrade automatically. Pass '-Ref $targetTag' to switch to the release explicitly, or '-Ref main' to stay on main."
+                }
+                Write-Host "[dry-run] Would check out release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))), detached HEAD) based on local tags."
+            }
+            if ($NewerMajorTag) {
+                Write-WarnNote "A new major release ($NewerMajorTag) is available and may include breaking changes."
+                Write-WarnNote "Review release notes at $ReleasesBaseUrl/$NewerMajorTag, then upgrade explicitly with: .\scripts\update.ps1 -Ref $NewerMajorTag"
+            }
+        }
     }
 } else {
     & git -C $VaultRoot fetch --tags origin
@@ -310,7 +592,9 @@ if ($DryRun) {
                     throw "git switch -c $Ref --track origin/$Ref failed (exit code $LASTEXITCODE)."
                 }
             }
+            Write-Host "Note: Tracking development branch '$Ref' rather than a pinned release tag." -ForegroundColor Yellow
         } else {
+            Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
             $commitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "--quiet", "$Ref^{commit}")
             if ($commitCheck.ExitCode -ne 0) {
                 throw "Git ref not found: '$Ref'."
@@ -319,12 +603,31 @@ if ($DryRun) {
             if ($LASTEXITCODE -ne 0) {
                 throw "git switch --detach $Ref failed (exit code $LASTEXITCODE)."
             }
-            Write-Host "Checked out detached ref '$Ref'. Run '.\scripts\update.ps1 -Ref main' later to return to main." -ForegroundColor Yellow
+            Write-Host "Checked out version ref '$Ref' (detached HEAD)." -ForegroundColor Yellow
         }
     } else {
-        & git -C $VaultRoot pull --ff-only
-        if ($LASTEXITCODE -ne 0) {
-            throw "git pull --ff-only failed (exit code $LASTEXITCODE). If you have local commits, rebase or resolve them manually."
+        Assert-NoUnpushedLocalCommits -GitExe $gitCmd.Source
+        $resolved = Resolve-DefaultReleaseTag -GitExe $gitCmd.Source -Installed $InstalledSemVer
+        $targetTag = $resolved.TargetTag
+        $NewerMajorTag = $resolved.NewerMajorTag
+
+        $targetCommitCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "rev-parse", "--verify", "$targetTag^{commit}")
+        if ($targetCommitCheck.ExitCode -ne 0 -or (-not $targetCommitCheck.Output)) {
+            throw "Could not resolve commit for release tag '$targetTag'."
+        }
+        $targetCommit = $targetCommitCheck.Output
+        if ($OldHead -eq $targetCommit) {
+            Write-Host "Already on latest compatible release: $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length))))."
+        } else {
+            $aheadCheck = Invoke-QuietCheck -FilePath $gitCmd.Source -Arguments @("-C", $VaultRoot, "merge-base", "--is-ancestor", $targetCommit, $OldHead)
+            if ($aheadCheck.ExitCode -eq 0) {
+                throw "Current HEAD ($($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length)))) is already ahead of release $targetTag ($($targetCommit.Substring(0, [Math]::Min(7, $targetCommit.Length)))). Refusing to downgrade automatically. Pass '-Ref $targetTag' to switch to the release explicitly, or '-Ref main' to stay on main."
+            }
+            & git -C $VaultRoot switch --detach $targetTag
+            if ($LASTEXITCODE -ne 0) {
+                throw "git switch --detach $targetTag failed (exit code $LASTEXITCODE)."
+            }
+            Write-Host "Checked out release $targetTag (detached HEAD)." -ForegroundColor Green
         }
     }
 
@@ -341,6 +644,11 @@ if ($DryRun) {
         Write-Host "Updated: $($OldHead.Substring(0, [Math]::Min(7, $OldHead.Length))) -> $($NewHead.Substring(0, [Math]::Min(7, $NewHead.Length))) ($($ChangedFiles.Count) file(s) changed)"
     } else {
         Write-Host "Already up to date at $($NewHead.Substring(0, [Math]::Min(7, $NewHead.Length)))."
+    }
+
+    if ($NewerMajorTag) {
+        Write-WarnNote "A new major release ($NewerMajorTag) is available and may include breaking changes."
+        Write-WarnNote "Review release notes at $ReleasesBaseUrl/$NewerMajorTag, then upgrade explicitly with: .\scripts\update.ps1 -Ref $NewerMajorTag"
     }
 }
 
