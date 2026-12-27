@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- `brain reindex` with Ollama no longer fails on local models: Graphify requests are limited to 6,000-token chunks and model thinking is turned off (set `GRAPHIFY_DISABLE_THINKING` to override). Requests also use Ollama's JSON mode, so a half-written reply no longer drops its notes. The rebuild time limit is now 30 minutes (was 10).
+
 ## [1.0.0] - 2026-12-26
 
 ### Added

@@ -29,11 +29,14 @@ _FOLDER_TO_TYPE: dict[str, NoteType] = {
     "raw": "raw",
 }
 _STAGING_PREFIX = "brain-wiki-graphify-"
-_DEFAULT_SUBPROCESS_TIMEOUT_S = 600.0
+# Local models can spend minutes on one request before Graphify splits it and retries.
+_DEFAULT_SUBPROCESS_TIMEOUT_S = 1800.0
 _STDERR_TAIL_CHARS = 1000
 _SNIPPET_MAX_CHARS = 200
 _RRF_K = 60
 _SUPERSEDED_PENALTY = 0.25
+# Graphify packs up to 60k tokens per request by default, which overflows local model context windows.
+_OLLAMA_TOKEN_BUDGET = 6000
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
@@ -238,6 +241,10 @@ class GraphifyBridge:
             env["GRAPHIFY_OLLAMA_KEEP_ALIVE"] = str(keep_alive)
             if not env.get("OLLAMA_API_KEY"):
                 env["OLLAMA_API_KEY"] = "ollama"
+            # Reasoning text eats the output budget and leaves the JSON reply empty.
+            env.setdefault("GRAPHIFY_DISABLE_THINKING", "1")
+            # A preset hash seed stops Graphify restarting itself, which would drop the launcher's patch.
+            env.setdefault("PYTHONHASHSEED", "0")
             return env
 
         if provider == "openai":
@@ -473,7 +480,16 @@ class GraphifyBridge:
             }
 
         backend_args_map: dict[str, list[str]] = {
-            "ollama": ["--backend", "ollama", "--model", self.llm.model, "--max-concurrency", "1"],
+            "ollama": [
+                "--backend",
+                "ollama",
+                "--model",
+                self.llm.model,
+                "--max-concurrency",
+                "1",
+                "--token-budget",
+                str(_OLLAMA_TOKEN_BUDGET),
+            ],
             "openai": ["--backend", "openai", "--model", self.llm.model],
             "anthropic": ["--backend", "claude", "--model", self.llm.model],
             "gemini": ["--backend", "gemini", "--model", self.llm.model],
@@ -517,8 +533,10 @@ class GraphifyBridge:
                     "stderr_tail": "",
                 }
 
+            # Ollama goes through the launcher, which turns on JSON output mode.
+            launcher = [sys.executable, "-m", "brain_wiki.graphify_launcher"] if provider == "ollama" else [graphify_bin]
             cmd = [
-                graphify_bin,
+                *launcher,
                 "extract",
                 str(staging_root),
                 *backend_args,
