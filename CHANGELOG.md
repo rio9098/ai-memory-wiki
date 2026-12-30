@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- The `anthropic` package is installed with the wiki, so `brain reindex` works with `BRAIN_LLM_PROVIDER=anthropic`.
 - `BRAIN_LLM_TOKEN_BUDGET` sets how many tokens of notes go into each graph request.
 
 ### Changed
