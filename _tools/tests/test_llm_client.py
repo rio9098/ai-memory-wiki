@@ -31,6 +31,7 @@ from brain_wiki.vault import VaultStore
 runner = CliRunner()
 
 _LLM_ENV_KEYS = (
+    "BRAIN_LLM_TOKEN_BUDGET",
     "BRAIN_VAULT_PATH",
     "BRAIN_LLM_PROVIDER",
     "BRAIN_LLM_BASE_URL",

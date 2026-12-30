@@ -36,7 +36,7 @@ _SNIPPET_MAX_CHARS = 200
 _RRF_K = 60
 _SUPERSEDED_PENALTY = 0.25
 # Graphify packs up to 60k tokens per request by default, which overflows local model context windows.
-_OLLAMA_TOKEN_BUDGET = 6000
+_LOCAL_TOKEN_BUDGET = 6000
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
@@ -220,6 +220,17 @@ class GraphifyBridge:
     def _provider(self) -> str:
         raw = getattr(self.llm, "provider", "ollama")
         return str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else "ollama"
+
+    def _is_local_openai(self, provider: str) -> bool:
+        """An OpenAI-compatible server on this computer, such as LM Studio or llama.cpp."""
+        base_url = getattr(self.llm, "base_url", None) or self.config.llm_base_url
+        return provider == "openai" and _is_loopback_url(str(base_url or ""))
+
+    def _token_budget(self, provider: str) -> int | None:
+        """Tokens per Graphify request, or None to keep Graphify's own default."""
+        if self.config.llm_token_budget is not None:
+            return self.config.llm_token_budget
+        return _LOCAL_TOKEN_BUDGET if provider == "ollama" or self._is_local_openai(provider) else None
 
     def _build_subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -480,16 +491,7 @@ class GraphifyBridge:
             }
 
         backend_args_map: dict[str, list[str]] = {
-            "ollama": [
-                "--backend",
-                "ollama",
-                "--model",
-                self.llm.model,
-                "--max-concurrency",
-                "1",
-                "--token-budget",
-                str(_OLLAMA_TOKEN_BUDGET),
-            ],
+            "ollama": ["--backend", "ollama", "--model", self.llm.model, "--max-concurrency", "1"],
             "openai": ["--backend", "openai", "--model", self.llm.model],
             "anthropic": ["--backend", "claude", "--model", self.llm.model],
             "gemini": ["--backend", "gemini", "--model", self.llm.model],
@@ -505,6 +507,13 @@ class GraphifyBridge:
                 "returncode": None,
                 "stderr_tail": f"Unsupported Graphify provider: {provider!r}",
             }
+
+        token_budget = self._token_budget(provider)
+        if self._is_local_openai(provider):
+            # Local servers queue or split their context across Graphify's four parallel requests.
+            backend_args = [*backend_args, "--max-concurrency", "1"]
+        if token_budget is not None:
+            backend_args = [*backend_args, "--token-budget", str(token_budget)]
 
         out_dir = self.config.vault_path / "_index"
         graph_out_dir = self.graph_path.parent
