@@ -59,6 +59,7 @@ class BrainConfig(BaseModel):
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_api_key: str | None = None
+    llm_token_budget: int | None = None
     ollama_host: str = DEFAULT_OLLAMA_HOST
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE
@@ -123,6 +124,11 @@ class BrainConfig(BaseModel):
                 raw_api_key = _get("GEMINI_API_KEY", "").strip() or _get("GOOGLE_API_KEY", "").strip()
         llm_api_key = raw_api_key or None
 
+        raw_budget = _get("BRAIN_LLM_TOKEN_BUDGET", "").strip()
+        if raw_budget and not (raw_budget.isdecimal() and int(raw_budget) > 0):
+            raise ValueError(f"BRAIN_LLM_TOKEN_BUDGET must be a positive whole number, got {raw_budget!r}")
+        llm_token_budget = int(raw_budget) if raw_budget else None
+
         raw_port = _get("BRAIN_HTTP_PORT", str(DEFAULT_HTTP_PORT)).strip()
         http_port = int(raw_port) if raw_port else DEFAULT_HTTP_PORT
 
@@ -135,6 +141,7 @@ class BrainConfig(BaseModel):
             llm_base_url=llm_base_url,
             llm_model=llm_model,
             llm_api_key=llm_api_key,
+            llm_token_budget=llm_token_budget,
             ollama_host=_get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST).strip() or DEFAULT_OLLAMA_HOST,
             ollama_model=_get("BRAIN_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL,
             ollama_keep_alive=_get("BRAIN_OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip()
