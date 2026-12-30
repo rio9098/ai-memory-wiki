@@ -221,12 +221,16 @@ class GraphifyBridge:
         raw = getattr(self.llm, "provider", "ollama")
         return str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else "ollama"
 
+    def _is_local_openai(self, provider: str) -> bool:
+        """An OpenAI-compatible server on this computer, such as LM Studio or llama.cpp."""
+        base_url = getattr(self.llm, "base_url", None) or self.config.llm_base_url
+        return provider == "openai" and _is_loopback_url(str(base_url or ""))
+
     def _token_budget(self, provider: str) -> int | None:
         """Tokens per Graphify request, or None to keep Graphify's own default."""
-        if self.config.llm_token_budget:
+        if self.config.llm_token_budget is not None:
             return self.config.llm_token_budget
-        local_openai = provider == "openai" and _is_loopback_url(str(getattr(self.llm, "base_url", "") or ""))
-        return _LOCAL_TOKEN_BUDGET if provider == "ollama" or local_openai else None
+        return _LOCAL_TOKEN_BUDGET if provider == "ollama" or self._is_local_openai(provider) else None
 
     def _build_subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -505,7 +509,10 @@ class GraphifyBridge:
             }
 
         token_budget = self._token_budget(provider)
-        if token_budget:
+        if self._is_local_openai(provider):
+            # Local servers queue or split their context across Graphify's four parallel requests.
+            backend_args = [*backend_args, "--max-concurrency", "1"]
+        if token_budget is not None:
             backend_args = [*backend_args, "--token-budget", str(token_budget)]
 
         out_dir = self.config.vault_path / "_index"

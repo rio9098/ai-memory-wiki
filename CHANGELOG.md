@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `BRAIN_LLM_TOKEN_BUDGET` sets how many tokens of notes go into each graph request.
 
 ### Changed
-- An `openai` provider pointing at this computer (LM Studio, vLLM, llama.cpp) now gets 6,000-token chunks, as Ollama does.
+- An `openai` provider pointing at this computer (LM Studio, vLLM, llama.cpp) now gets 6,000-token chunks and one request at a time, as Ollama does.
 
 ### Fixed
 - `brain reindex` with Ollama no longer fails on local models: Graphify requests are limited to 6,000-token chunks and model thinking is turned off (to override, set `GRAPHIFY_DISABLE_THINKING` in the shell environment; `.env` is not read for it). Requests also use Ollama's JSON mode, so a half-written reply no longer drops its notes. The rebuild time limit is now 30 minutes (was 10).

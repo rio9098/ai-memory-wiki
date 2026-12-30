@@ -59,7 +59,7 @@ class BrainConfig(BaseModel):
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_api_key: str | None = None
-    llm_token_budget: int | None = None
+    llm_token_budget: int | None = Field(default=None, gt=0)
     ollama_host: str = DEFAULT_OLLAMA_HOST
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE
