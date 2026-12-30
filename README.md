@@ -17,14 +17,14 @@ Clone the latest release tag (check the [Releases page](https://github.com/rio90
 
 ### Windows (PowerShell)
 ```powershell
-git clone --branch v1.0.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
+git clone --branch v1.1.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
 cd ai-memory-wiki
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
 ### macOS & Linux
 ```bash
-git clone --branch v1.0.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
+git clone --branch v1.1.0 https://github.com/rio9098/ai-memory-wiki.git ai-memory-wiki
 cd ai-memory-wiki
 ./scripts/setup.sh
 ```
