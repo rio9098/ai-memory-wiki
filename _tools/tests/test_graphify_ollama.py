@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -267,6 +268,8 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
 
     monkeypatch.setattr(ollama, "is_available", lambda: True)
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.delenv("GRAPHIFY_DISABLE_THINKING", raising=False)
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
 
     preexisting_backup = tmp_vault / "_index" / "graphify-out" / "2020-01-01"
     preexisting_backup.mkdir(parents=True, exist_ok=True)
@@ -276,11 +279,11 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         observed["cmds"].append(cmd)
         observed["calls"].append(kwargs)
-        subcmd = cmd[1]
+        subcmd = "extract" if "extract" in cmd else cmd[1]
         if subcmd == "extract":
             observed["cmd"] = cmd
             observed["kwargs"] = kwargs
-            staged_dir = Path(cmd[2])
+            staged_dir = Path(cmd[cmd.index("extract") + 1])
             observed["staged_files"] = sorted(
                 p.relative_to(staged_dir).as_posix() for p in staged_dir.rglob("*") if p.is_file()
             )
@@ -330,7 +333,7 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
     assert result["warnings"] == []
     assert not dirty_marker.exists()
 
-    assert [c[1] for c in observed["cmds"]] == ["extract", "cluster-only", "export"]
+    assert [c[1] for c in observed["cmds"][1:]] == ["cluster-only", "export"]
     cluster_cmd = observed["cmds"][1]
     assert Path(cluster_cmd[2]) == tmp_vault / "_index"
     assert "--no-label" in cluster_cmd and "--no-viz" in cluster_cmd
@@ -347,12 +350,16 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
     assert preexisting_backup.is_dir()
 
     cmd = observed["cmd"]
-    assert cmd[1] == "extract"
+    # Ollama extraction goes through the launcher that turns on JSON mode.
+    # -P keeps the caller's working directory off the import path.
+    assert cmd[:5] == [sys.executable, "-P", "-m", "brain_wiki.graphify_launcher", "extract"]
     assert "--backend" in cmd and cmd[cmd.index("--backend") + 1] == "ollama"
     assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "qwen3:8b"
     assert "--max-concurrency" in cmd and cmd[cmd.index("--max-concurrency") + 1] == "1"
     assert "--out" in cmd and Path(cmd[cmd.index("--out") + 1]) == tmp_vault / "_index"
     assert "--force" in cmd
+    # Small chunks keep prompt plus reply inside a local model's context window.
+    assert "--token-budget" in cmd and cmd[cmd.index("--token-budget") + 1] == "6000"
 
     assert observed["staged_files"] == [note.rel_path]
     assert not observed["staged_dir"].exists()  # temp staging dir cleaned up
@@ -366,6 +373,21 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
         assert call_kwargs["env"]["OLLAMA_HOST"] == "http://127.0.0.1:11434"
         assert call_kwargs["env"]["GRAPHIFY_OLLAMA_KEEP_ALIVE"] == "5m"
         assert call_kwargs["env"]["OLLAMA_API_KEY"] == "ollama"
+        assert call_kwargs["env"]["GRAPHIFY_DISABLE_THINKING"] == "1"
+        # Without a fixed hash seed Graphify restarts itself and loses the patch.
+        assert call_kwargs["env"]["PYTHONHASHSEED"] == "0"
+
+
+def test_graphify_env_keeps_thinking_and_hash_seed_the_user_already_set(tmp_vault: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GRAPHIFY_DISABLE_THINKING", "0")
+    monkeypatch.setenv("PYTHONHASHSEED", "42")
+    config = BrainConfig(vault_path=tmp_vault)
+    bridge = GraphifyBridge(config, OllamaClient(host=config.ollama_host, model=config.ollama_model))
+
+    env = bridge._build_subprocess_env()
+
+    assert env["GRAPHIFY_DISABLE_THINKING"] == "0"
+    assert env["PYTHONHASHSEED"] == "42"
 
 
 def test_graphify_reindex_treats_export_failures_as_non_fatal_warnings(
@@ -384,7 +406,7 @@ def test_graphify_reindex_treats_export_failures_as_non_fatal_warnings(
     monkeypatch.setattr(ollama, "is_available", lambda: True)
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if cmd[1] == "extract":
+        if "extract" in cmd:
             out_dir = Path(cmd[cmd.index("--out") + 1])
             graph_out = out_dir / "graphify-out" / "graph.json"
             graph_out.parent.mkdir(parents=True, exist_ok=True)
