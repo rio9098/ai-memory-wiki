@@ -9,6 +9,7 @@ import pytest
 from brain_wiki.config import BrainConfig
 
 CONFIG_ENV_KEYS = (
+    "BRAIN_LLM_TOKEN_BUDGET",
     "BRAIN_VAULT_PATH",
     "OLLAMA_HOST",
     "BRAIN_OLLAMA_MODEL",
