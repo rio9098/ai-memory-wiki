@@ -534,7 +534,10 @@ class GraphifyBridge:
                 }
 
             # Ollama goes through the launcher, which turns on JSON output mode.
-            launcher = [sys.executable, "-m", "brain_wiki.graphify_launcher"] if provider == "ollama" else [graphify_bin]
+            # -P: without it, -m would import from the caller's working directory first.
+            launcher = (
+                [sys.executable, "-P", "-m", "brain_wiki.graphify_launcher"] if provider == "ollama" else [graphify_bin]
+            )
             cmd = [
                 *launcher,
                 "extract",

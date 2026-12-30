@@ -269,6 +269,7 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
     monkeypatch.setattr(ollama, "is_available", lambda: True)
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     monkeypatch.delenv("GRAPHIFY_DISABLE_THINKING", raising=False)
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
 
     preexisting_backup = tmp_vault / "_index" / "graphify-out" / "2020-01-01"
     preexisting_backup.mkdir(parents=True, exist_ok=True)
@@ -350,7 +351,8 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
 
     cmd = observed["cmd"]
     # Ollama extraction goes through the launcher that turns on JSON mode.
-    assert cmd[:4] == [sys.executable, "-m", "brain_wiki.graphify_launcher", "extract"]
+    # -P keeps the caller's working directory off the import path.
+    assert cmd[:5] == [sys.executable, "-P", "-m", "brain_wiki.graphify_launcher", "extract"]
     assert "--backend" in cmd and cmd[cmd.index("--backend") + 1] == "ollama"
     assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "qwen3:8b"
     assert "--max-concurrency" in cmd and cmd[cmd.index("--max-concurrency") + 1] == "1"
@@ -374,6 +376,18 @@ def test_graphify_reindex_stages_only_markdown_content_dirs_and_passes_ollama_ar
         assert call_kwargs["env"]["GRAPHIFY_DISABLE_THINKING"] == "1"
         # Without a fixed hash seed Graphify restarts itself and loses the patch.
         assert call_kwargs["env"]["PYTHONHASHSEED"] == "0"
+
+
+def test_graphify_env_keeps_thinking_and_hash_seed_the_user_already_set(tmp_vault: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GRAPHIFY_DISABLE_THINKING", "0")
+    monkeypatch.setenv("PYTHONHASHSEED", "42")
+    config = BrainConfig(vault_path=tmp_vault)
+    bridge = GraphifyBridge(config, OllamaClient(host=config.ollama_host, model=config.ollama_model))
+
+    env = bridge._build_subprocess_env()
+
+    assert env["GRAPHIFY_DISABLE_THINKING"] == "0"
+    assert env["PYTHONHASHSEED"] == "42"
 
 
 def test_graphify_reindex_treats_export_failures_as_non_fatal_warnings(
