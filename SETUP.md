@@ -47,7 +47,7 @@ All `brain rescue` and `brain lint --semantic` calls use pure `httpx` with **zer
 | --- | --- | --- | --- |
 | `ollama` (default) | Local Ollama (`http://127.0.0.1:11434`) | none | Keeps `keep_alive: "5m"`; best for fully offline local GPU/CPU use. |
 | `openai` | OpenAI, OpenRouter, NVIDIA NIM, Groq, DeepSeek, Gemini OpenAI-compat, LM Studio, vLLM, llama.cpp | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | Zero extra packages for both `brain` **and** Tier 2 Graphify (`openai` SDK is already bundled with `graphifyy[ollama]`). |
-| `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | Pure `httpx` works out of the box for rescue/lint. Graphify native `--backend claude` requires `anthropic` installed (or use OpenRouter via `openai`). |
+| `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` | Works out of the box: rescue and lint use `httpx`, and the graph (`--backend claude`) uses the bundled `anthropic` package. |
 | `gemini` | Google Gemini REST API (`x-goog-api-key` header) | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | Zero extra packages for both `brain` **and** Tier 2 Graphify (`graphifyy`'s `--backend gemini` uses the already-bundled `openai` SDK against Gemini's OpenAI-compatible endpoint). |
 | `none` | Zero-LLM mode | none | Instant Tier 1 SQLite FTS5 search & raw redacted rescue fallback; `brain doctor` reports `[PASS]` and `brain reindex` skips Graphify cleanly. |
 

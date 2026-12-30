@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- The `anthropic` package is installed with the wiki, so `brain reindex` works with `BRAIN_LLM_PROVIDER=anthropic`.
+
 ### Fixed
 - `brain reindex` with Ollama no longer fails on local models: Graphify requests are limited to 6,000-token chunks and model thinking is turned off (to override, set `GRAPHIFY_DISABLE_THINKING` in the shell environment; `.env` is not read for it). Requests also use Ollama's JSON mode, so a half-written reply no longer drops its notes. The rebuild time limit is now 30 minutes (was 10).
 
